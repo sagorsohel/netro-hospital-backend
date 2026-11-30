@@ -124,6 +124,11 @@ export const medicines = pgTable("medicines", {
   minThresholdPieces: integer("min_threshold_pieces").default(100),
   supplier: varchar("supplier", { length: 255 }),
   branch: varchar("branch", { length: 255 }).default("Main Hospital Pharmacy"),
+  mainPackaging: varchar("main_packaging", { length: 100 }).default("Box"),
+  subPackaging: varchar("sub_packaging", { length: 100 }).default("Strip"),
+  smallestUnit: varchar("smallest_unit", { length: 100 }).default("Tablet"),
+  quantityPerBox: integer("quantity_per_box").default(10),
+  quantityPerStrip: integer("quantity_per_strip").default(10),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -632,3 +637,20 @@ export const pharmacyCustomers = pgTable(
     uniqueIndex("pharmacy_customers_pharmacy_phone_idx").on(table.pharmacyId, table.phone),
   ]
 );
+
+// 26. Pharmacy Packaging Presets / Templates (Settings tab for packaging configuration)
+export const pharmacyPackagingPresets = pgTable("pharmacy_packaging_presets", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  pharmacyId: integer("pharmacy_id")
+    .notNull()
+    .references(() => pharmacies.id, { onDelete: "cascade" }),
+  name: varchar("name", { length: 255 }).notNull(),
+  mainPackaging: varchar("main_packaging", { length: 100 }).notNull().default("Box"),
+  subPackaging: varchar("sub_packaging", { length: 100 }).notNull().default("Strip"),
+  smallestUnit: varchar("smallest_unit", { length: 100 }).notNull().default("Tablet"),
+  quantityPerBox: integer("quantity_per_box").notNull().default(10),
+  quantityPerStrip: integer("quantity_per_strip").notNull().default(10),
+  isDefault: boolean("is_default").default(false),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});

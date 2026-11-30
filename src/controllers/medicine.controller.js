@@ -87,8 +87,13 @@ export const createMedicine = async (req, res, next) => {
       generic,
       category,
       cartonQty = 0,
-      packetPerCarton = 10,
-      piecePerPacket = 10,
+      packetPerCarton,
+      piecePerPacket,
+      mainPackaging = "Box",
+      subPackaging = "Strip",
+      smallestUnit = "Tablet",
+      quantityPerBox,
+      quantityPerStrip,
       unitSellingPrice,
       stripSellingPrice,
       batchNo,
@@ -98,10 +103,19 @@ export const createMedicine = async (req, res, next) => {
       branch = "Main Hospital Pharmacy",
     } = req.body;
 
+    // Harmonize packaging fields
+    const finalQuantityPerBox = Number(quantityPerBox || packetPerCarton || 10);
+    const finalQuantityPerStrip = Number(quantityPerStrip || piecePerPacket || 10);
+    const finalBoxQty = Number(req.body.boxQty !== undefined ? req.body.boxQty : cartonQty);
+
+    const calculatedTotal = finalBoxQty > 0 
+      ? finalBoxQty * finalQuantityPerBox * finalQuantityPerStrip 
+      : finalQuantityPerBox * finalQuantityPerStrip;
+
     const totalPieces =
       req.body.totalPieces !== undefined
         ? Number(req.body.totalPieces)
-        : Number(cartonQty) * Number(packetPerCarton) * Number(piecePerPacket);
+        : calculatedTotal;
 
     const [created] = await db
       .insert(medicines)
@@ -110,12 +124,17 @@ export const createMedicine = async (req, res, next) => {
         name,
         generic,
         category,
-        cartonQty: Number(cartonQty),
-        packetPerCarton: Number(packetPerCarton),
-        piecePerPacket: Number(piecePerPacket),
+        cartonQty: finalBoxQty,
+        packetPerCarton: finalQuantityPerBox,
+        piecePerPacket: finalQuantityPerStrip,
+        mainPackaging,
+        subPackaging,
+        smallestUnit,
+        quantityPerBox: finalQuantityPerBox,
+        quantityPerStrip: finalQuantityPerStrip,
         totalPieces,
         unitSellingPrice: String(unitSellingPrice),
-        stripSellingPrice: String(stripSellingPrice || Number(unitSellingPrice) * Number(piecePerPacket)),
+        stripSellingPrice: String(stripSellingPrice || Number(unitSellingPrice) * finalQuantityPerStrip),
         batchNo: batchNo || `BATCH-${Date.now().toString().slice(-4)}`,
         expiryDate: expiryDate || "2027-12-31",
         minThresholdPieces: Number(minThresholdPieces),
@@ -145,12 +164,30 @@ export const updateMedicine = async (req, res, next) => {
     if (!existing) throw ApiError.notFound("Medicine not found.");
 
     const updates = { ...req.body };
+
+    // Harmonize packaging updates if provided
+    if (updates.quantityPerBox !== undefined && updates.packetPerCarton === undefined) {
+      updates.packetPerCarton = Number(updates.quantityPerBox);
+    }
+    if (updates.packetPerCarton !== undefined && updates.quantityPerBox === undefined) {
+      updates.quantityPerBox = Number(updates.packetPerCarton);
+    }
+    if (updates.quantityPerStrip !== undefined && updates.piecePerPacket === undefined) {
+      updates.piecePerPacket = Number(updates.quantityPerStrip);
+    }
+    if (updates.piecePerPacket !== undefined && updates.quantityPerStrip === undefined) {
+      updates.quantityPerStrip = Number(updates.piecePerPacket);
+    }
+    if (updates.boxQty !== undefined && updates.cartonQty === undefined) {
+      updates.cartonQty = Number(updates.boxQty);
+    }
+
     if (updates.cartonQty !== undefined || updates.packetPerCarton !== undefined || updates.piecePerPacket !== undefined) {
       const cQty = updates.cartonQty !== undefined ? Number(updates.cartonQty) : existing.cartonQty;
       const pPerC = updates.packetPerCarton !== undefined ? Number(updates.packetPerCarton) : existing.packetPerCarton;
       const pcPerP = updates.piecePerPacket !== undefined ? Number(updates.piecePerPacket) : existing.piecePerPacket;
       if (updates.totalPieces === undefined) {
-        updates.totalPieces = cQty * pPerC * pcPerP;
+        updates.totalPieces = cQty > 0 ? cQty * pPerC * pcPerP : pPerC * pcPerP;
       }
     }
 

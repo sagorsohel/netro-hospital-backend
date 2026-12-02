@@ -1,3 +1,4 @@
+import jwt from "jsonwebtoken";
 import { db } from "../db/index.js";
 import { medicines } from "../db/schema.js";
 import { eq, ilike, or, desc, sql, lte } from "drizzle-orm";
@@ -5,6 +6,28 @@ import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
 import { ApiError } from "../utils/ApiError.js";
+import { JWT_SECRET } from "../middleware/pharmacyAuth.js";
+import {
+  resolveSupplierForMedicine,
+  recordSupplierPurchaseEntry,
+} from "../utils/supplierLedger.js";
+
+const extractOptionalPharmacyId = (req) => {
+  if (req.actor?.pharmacyId) return Number(req.actor.pharmacyId);
+  if (req.body?.pharmacyId) return Number(req.body.pharmacyId);
+  if (req.query?.pharmacyId) return Number(req.query.pharmacyId);
+  try {
+    const authHeader = req.headers?.authorization;
+    if (authHeader && authHeader.startsWith("Bearer ")) {
+      const token = authHeader.split(" ")[1];
+      const decoded = jwt.verify(token, JWT_SECRET);
+      if (decoded?.pharmacyId) return Number(decoded.pharmacyId);
+    }
+  } catch {
+    // ignore optional token errors
+  }
+  return 1001;
+};
 
 /**
  * @desc Get all medicines (search, category, lowStock filter, pagination)
@@ -99,9 +122,25 @@ export const createMedicine = async (req, res, next) => {
       batchNo,
       expiryDate,
       minThresholdPieces = 100,
+      supplierId,
       supplier,
+      purchasePricePerBox = 0,
+      totalPurchaseAmount,
+      paidAmount = 0,
+      paymentMethod = "Cash",
+      purchaseDate,
+      purchaseNotes,
       branch = "Main Hospital Pharmacy",
     } = req.body;
+
+    const pharmacyId = extractOptionalPharmacyId(req);
+
+    // Resolve registered supplier depot if matched by id or company name
+    const matchedSupplier = await resolveSupplierForMedicine({
+      pharmacyId,
+      supplierId,
+      supplierName: supplier,
+    });
 
     // Harmonize packaging fields
     const finalQuantityPerBox = Number(quantityPerBox || packetPerCarton || 10);
@@ -116,6 +155,8 @@ export const createMedicine = async (req, res, next) => {
       req.body.totalPieces !== undefined
         ? Number(req.body.totalPieces)
         : calculatedTotal;
+
+    const unitBoxCost = Math.max(0, parseFloat(String(purchasePricePerBox || 0)) || 0);
 
     const [created] = await db
       .insert(medicines)
@@ -138,15 +179,44 @@ export const createMedicine = async (req, res, next) => {
         batchNo: batchNo || `BATCH-${Date.now().toString().slice(-4)}`,
         expiryDate: expiryDate || "2027-12-31",
         minThresholdPieces: Number(minThresholdPieces),
-        supplier: supplier || "Direct Supply",
+        supplierId: matchedSupplier?.id || supplierId || null,
+        supplier: matchedSupplier?.companyName || supplier || "Direct Supply",
+        purchasePricePerBox: unitBoxCost.toFixed(2),
         branch,
       })
       .returning();
+
+    // Automatically calculate & record Supplier Purchase Ledger entry for that date
+    let supplierPurchase = null;
+    if (matchedSupplier) {
+      supplierPurchase = await recordSupplierPurchaseEntry({
+        pharmacyId,
+        supplierId: matchedSupplier.id,
+        medicineId: created.id,
+        medicineName: created.name,
+        generic: created.generic,
+        batchNo: created.batchNo,
+        purchaseDate,
+        boxQty: finalBoxQty,
+        quantityPerBox: finalQuantityPerBox,
+        quantityPerStrip: finalQuantityPerStrip,
+        totalPieces,
+        mainPackaging,
+        subPackaging,
+        smallestUnit,
+        purchasePricePerBox: unitBoxCost,
+        totalAmount: totalPurchaseAmount,
+        paidAmount,
+        paymentMethod,
+        notes: purchaseNotes,
+      });
+    }
 
     res.status(201).json({
       success: true,
       message: `${created.name} added to inventory.`,
       data: created,
+      supplierPurchase,
     });
   } catch (error) {
     next(error);
@@ -163,7 +233,18 @@ export const updateMedicine = async (req, res, next) => {
     const [existing] = await db.select().from(medicines).where(eq(medicines.id, id));
     if (!existing) throw ApiError.notFound("Medicine not found.");
 
-    const updates = { ...req.body };
+    const {
+      boxQty,
+      pharmacyId: bodyPharmacyId,
+      totalPurchaseAmount,
+      paidAmount,
+      paymentMethod,
+      purchaseDate,
+      purchaseNotes,
+      recordPurchase,
+      restockBoxes,
+      ...updates
+    } = req.body;
 
     // Harmonize packaging updates if provided
     if (updates.quantityPerBox !== undefined && updates.packetPerCarton === undefined) {
@@ -178,8 +259,8 @@ export const updateMedicine = async (req, res, next) => {
     if (updates.piecePerPacket !== undefined && updates.quantityPerStrip === undefined) {
       updates.quantityPerStrip = Number(updates.piecePerPacket);
     }
-    if (updates.boxQty !== undefined && updates.cartonQty === undefined) {
-      updates.cartonQty = Number(updates.boxQty);
+    if (boxQty !== undefined && updates.cartonQty === undefined) {
+      updates.cartonQty = Number(boxQty);
     }
 
     if (updates.cartonQty !== undefined || updates.packetPerCarton !== undefined || updates.piecePerPacket !== undefined) {
@@ -191,11 +272,61 @@ export const updateMedicine = async (req, res, next) => {
       }
     }
 
+    const pharmacyId = extractOptionalPharmacyId(req);
+    if (updates.supplier !== undefined || updates.supplierId !== undefined) {
+      const matched = await resolveSupplierForMedicine({
+        pharmacyId,
+        supplierId: updates.supplierId,
+        supplierName: updates.supplier,
+      });
+      if (matched) {
+        updates.supplierId = matched.id;
+        updates.supplier = matched.companyName;
+      }
+    }
+    if (updates.purchasePricePerBox !== undefined) {
+      updates.purchasePricePerBox = String(Math.max(0, parseFloat(String(updates.purchasePricePerBox || 0)) || 0).toFixed(2));
+    }
+
     const [updated] = await db
       .update(medicines)
       .set(updates)
       .where(eq(medicines.id, id))
       .returning();
+
+    if (recordPurchase) {
+      const matched = await resolveSupplierForMedicine({
+        pharmacyId,
+        supplierId: updated.supplierId,
+        supplierName: updated.supplier,
+      });
+      if (matched) {
+        const addedBoxes = Number(restockBoxes !== undefined ? restockBoxes : updated.cartonQty || 0);
+        const qBox = Number(updated.quantityPerBox || updated.packetPerCarton || 10);
+        const qStrip = Number(updated.quantityPerStrip || updated.piecePerPacket || 10);
+        await recordSupplierPurchaseEntry({
+          pharmacyId,
+          supplierId: matched.id,
+          medicineId: updated.id,
+          medicineName: updated.name,
+          generic: updated.generic,
+          batchNo: updated.batchNo,
+          purchaseDate,
+          boxQty: addedBoxes,
+          quantityPerBox: qBox,
+          quantityPerStrip: qStrip,
+          totalPieces: addedBoxes * qBox * qStrip,
+          mainPackaging: updated.mainPackaging,
+          subPackaging: updated.subPackaging,
+          smallestUnit: updated.smallestUnit,
+          purchasePricePerBox: updated.purchasePricePerBox,
+          totalAmount: totalPurchaseAmount,
+          paidAmount: paidAmount || 0,
+          paymentMethod: paymentMethod || "Cash",
+          notes: purchaseNotes,
+        });
+      }
+    }
 
     res.json({ success: true, message: "Medicine updated.", data: updated });
   } catch (error) {

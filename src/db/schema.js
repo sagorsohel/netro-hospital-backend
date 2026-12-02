@@ -122,7 +122,9 @@ export const medicines = pgTable("medicines", {
   batchNo: varchar("batch_no", { length: 100 }).notNull(),
   expiryDate: varchar("expiry_date", { length: 50 }).notNull(),
   minThresholdPieces: integer("min_threshold_pieces").default(100),
+  supplierId: varchar("supplier_id", { length: 64 }),
   supplier: varchar("supplier", { length: 255 }),
+  purchasePricePerBox: numeric("purchase_price_per_box", { precision: 12, scale: 2 }).default("0.00"),
   branch: varchar("branch", { length: 255 }).default("Main Hospital Pharmacy"),
   mainPackaging: varchar("main_packaging", { length: 100 }).default("Box"),
   subPackaging: varchar("sub_packaging", { length: 100 }).default("Strip"),
@@ -668,4 +670,53 @@ export const pharmacySuppliers = pgTable("pharmacy_suppliers", {
   isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// 28. Pharmacy Supplier Purchases / Stock-In Ledger (date-wise items & costs)
+export const pharmacySupplierPurchases = pgTable("pharmacy_supplier_purchases", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  pharmacyId: integer("pharmacy_id")
+    .notNull()
+    .references(() => pharmacies.id, { onDelete: "cascade" }),
+  supplierId: varchar("supplier_id", { length: 64 })
+    .notNull()
+    .references(() => pharmacySuppliers.id, { onDelete: "cascade" }),
+  medicineId: varchar("medicine_id", { length: 64 }),
+  medicineName: varchar("medicine_name", { length: 255 }).notNull(),
+  generic: varchar("generic", { length: 255 }),
+  batchNo: varchar("batch_no", { length: 100 }),
+  purchaseDate: varchar("purchase_date", { length: 20 }).notNull(), // YYYY-MM-DD
+  voucherNo: varchar("voucher_no", { length: 100 }).notNull(), // e.g. VOU-20261202
+  boxQty: integer("box_qty").notNull().default(0),
+  quantityPerBox: integer("quantity_per_box").notNull().default(10),
+  quantityPerStrip: integer("quantity_per_strip").notNull().default(10),
+  totalPieces: integer("total_pieces").notNull().default(0),
+  mainPackaging: varchar("main_packaging", { length: 100 }).default("Box"),
+  subPackaging: varchar("sub_packaging", { length: 100 }).default("Strip"),
+  smallestUnit: varchar("smallest_unit", { length: 100 }).default("Tablet"),
+  purchasePricePerBox: numeric("purchase_price_per_box", { precision: 12, scale: 2 }).default("0.00"),
+  totalAmount: numeric("total_amount", { precision: 12, scale: 2 }).notNull().default("0.00"),
+  paidAmount: numeric("paid_amount", { precision: 12, scale: 2 }).notNull().default("0.00"),
+  dueAmount: numeric("due_amount", { precision: 12, scale: 2 }).notNull().default("0.00"),
+  paymentMethod: varchar("payment_method", { length: 50 }).default("Cash"),
+  notes: varchar("notes", { length: 500 }),
+  createdAt: timestamp("created_at").defaultNow(),
+});
+
+// 29. Pharmacy Supplier Payments (tracks both initial stock-in payments and later due payments)
+export const pharmacySupplierPayments = pgTable("pharmacy_supplier_payments", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  pharmacyId: integer("pharmacy_id")
+    .notNull()
+    .references(() => pharmacies.id, { onDelete: "cascade" }),
+  supplierId: varchar("supplier_id", { length: 64 })
+    .notNull()
+    .references(() => pharmacySuppliers.id, { onDelete: "cascade" }),
+  purchaseId: varchar("purchase_id", { length: 64 }),
+  paymentDate: varchar("payment_date", { length: 20 }).notNull(), // YYYY-MM-DD
+  receiptNo: varchar("receipt_no", { length: 100 }).notNull(),
+  amount: numeric("amount", { precision: 12, scale: 2 }).notNull(),
+  paymentMethod: varchar("payment_method", { length: 50 }).default("Cash"),
+  note: varchar("note", { length: 500 }),
+  createdAt: timestamp("created_at").defaultNow(),
 });

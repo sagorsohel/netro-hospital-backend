@@ -1,10 +1,19 @@
 import { db } from "../db/index.js";
-import { pharmacySuppliers } from "../db/schema.js";
+import {
+  pharmacySuppliers,
+  pharmacySupplierPurchases,
+  pharmacySupplierPayments,
+} from "../db/schema.js";
 import { eq, and, ilike, or, desc, sql } from "drizzle-orm";
 import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
 import { ApiError } from "../utils/ApiError.js";
+import {
+  allocateSupplierPayment,
+  buildSupplierHistoryData,
+  recordSupplierPurchaseEntry,
+} from "../utils/supplierLedger.js";
 
 /**
  * Helper to determine the strictly scoped pharmacy ID
@@ -49,7 +58,7 @@ export const getPharmacySuppliers = async (req, res, next) => {
 
     const where = combineConditions(conditions);
 
-    const [list, [{ total }]] = await Promise.all([
+    const [list, [{ total }], purchaseTotals, paymentTotals] = await Promise.all([
       db
         .select()
         .from(pharmacySuppliers)
@@ -58,11 +67,46 @@ export const getPharmacySuppliers = async (req, res, next) => {
         .limit(limit)
         .offset(offset),
       db.select({ total: sql`count(*)`.mapWith(Number) }).from(pharmacySuppliers).where(where),
+      db
+        .select({
+          supplierId: pharmacySupplierPurchases.supplierId,
+          totalBilled: sql`COALESCE(SUM(${pharmacySupplierPurchases.totalAmount}), 0)`,
+          purchaseCount: sql`COUNT(*)`.mapWith(Number),
+        })
+        .from(pharmacySupplierPurchases)
+        .where(eq(pharmacySupplierPurchases.pharmacyId, pharmacyId))
+        .groupBy(pharmacySupplierPurchases.supplierId),
+      db
+        .select({
+          supplierId: pharmacySupplierPayments.supplierId,
+          totalPaid: sql`COALESCE(SUM(${pharmacySupplierPayments.amount}), 0)`,
+        })
+        .from(pharmacySupplierPayments)
+        .where(eq(pharmacySupplierPayments.pharmacyId, pharmacyId))
+        .groupBy(pharmacySupplierPayments.supplierId),
     ]);
+
+    const purchaseMap = new Map(purchaseTotals.map((p) => [p.supplierId, p]));
+    const paymentMap = new Map(paymentTotals.map((p) => [p.supplierId, p]));
+
+    const enrichedList = list.map((sup) => {
+      const pStats = purchaseMap.get(sup.id);
+      const payStats = paymentMap.get(sup.id);
+      const totalBilled = Number(parseFloat(String(pStats?.totalBilled || 0)).toFixed(2));
+      const totalPaid = Number(parseFloat(String(payStats?.totalPaid || 0)).toFixed(2));
+      const totalDue = Math.max(0, Number((totalBilled - totalPaid).toFixed(2)));
+      return {
+        ...sup,
+        totalBilled,
+        totalPaid,
+        totalDue,
+        purchaseCount: Number(pStats?.purchaseCount || 0),
+      };
+    });
 
     res.json({
       success: true,
-      data: list,
+      data: enrichedList,
       pagination: buildPaginationMeta(total, page, limit),
     });
   } catch (error) {
@@ -210,6 +254,126 @@ export const deletePharmacySupplier = async (req, res, next) => {
     res.json({
       success: true,
       message: "Supplier depot deleted successfully.",
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc Get complete supplier details, date-wise purchase vouchers, due & payment history
+ * @route GET /api/v1/pharmacy-suppliers/:id/history
+ */
+export const getPharmacySupplierHistory = async (req, res, next) => {
+  try {
+    const pharmacyId = resolvePharmacyId(req);
+    const { id } = req.params;
+
+    const [supplier] = await db
+      .select()
+      .from(pharmacySuppliers)
+      .where(and(eq(pharmacySuppliers.pharmacyId, pharmacyId), eq(pharmacySuppliers.id, id)));
+
+    if (!supplier) {
+      throw ApiError.notFound("Supplier depot not found in this pharmacy.");
+    }
+
+    const history = await buildSupplierHistoryData(pharmacyId, id);
+
+    res.json({
+      success: true,
+      data: {
+        supplier,
+        ...history,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc Record a payment (full/partial due settlement) for a supplier depot
+ * @route POST /api/v1/pharmacy-suppliers/:id/payments
+ */
+export const recordPharmacySupplierPayment = async (req, res, next) => {
+  try {
+    const pharmacyId = resolvePharmacyId(req);
+    const { id } = req.params;
+    const { amount, paymentDate, paymentMethod = "Cash", note, targetDate } = req.body;
+
+    const [supplier] = await db
+      .select()
+      .from(pharmacySuppliers)
+      .where(and(eq(pharmacySuppliers.pharmacyId, pharmacyId), eq(pharmacySuppliers.id, id)));
+
+    if (!supplier) {
+      throw ApiError.notFound("Supplier depot not found in this pharmacy.");
+    }
+
+    const numAmount = parseFloat(String(amount || 0));
+    if (isNaN(numAmount) || numAmount <= 0) {
+      throw ApiError.badRequest("Payment amount must be greater than zero.");
+    }
+
+    const payment = await allocateSupplierPayment({
+      pharmacyId,
+      supplierId: id,
+      amount: numAmount,
+      paymentDate,
+      paymentMethod,
+      note,
+      targetDate,
+    });
+
+    const history = await buildSupplierHistoryData(pharmacyId, id);
+
+    res.status(201).json({
+      success: true,
+      message: `Payment of ৳${numAmount.toFixed(2)} recorded for ${supplier.companyName}.`,
+      data: {
+        payment,
+        summary: history.summary,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc Record a standalone purchase/supply entry for a supplier depot
+ * @route POST /api/v1/pharmacy-suppliers/:id/purchases
+ */
+export const createPharmacySupplierPurchase = async (req, res, next) => {
+  try {
+    const pharmacyId = resolvePharmacyId(req);
+    const { id } = req.params;
+
+    const [supplier] = await db
+      .select()
+      .from(pharmacySuppliers)
+      .where(and(eq(pharmacySuppliers.pharmacyId, pharmacyId), eq(pharmacySuppliers.id, id)));
+
+    if (!supplier) {
+      throw ApiError.notFound("Supplier depot not found in this pharmacy.");
+    }
+
+    const { medicineName } = req.body;
+    if (!medicineName || !medicineName.trim()) {
+      throw ApiError.badRequest("Medicine / Item name is required.");
+    }
+
+    const purchase = await recordSupplierPurchaseEntry({
+      pharmacyId,
+      supplierId: id,
+      ...req.body,
+    });
+
+    res.status(201).json({
+      success: true,
+      message: "Supplier purchase entry recorded.",
+      data: purchase,
     });
   } catch (error) {
     next(error);

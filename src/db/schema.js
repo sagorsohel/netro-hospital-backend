@@ -134,6 +134,7 @@ export const medicines = pgTable("medicines", {
   boxesPerCarton: integer("boxes_per_carton").default(1),
   packingSystemId: varchar("packing_system_id", { length: 64 }),
   packingType: varchar("packing_type", { length: 100 }),
+  rackLocation: varchar("rack_location", { length: 150 }),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -736,6 +737,46 @@ export const pharmacyUnits = pgTable("pharmacy_units", {
   nameEn: varchar("name_en", { length: 100 }).notNull(),
   nameBn: varchar("name_bn", { length: 100 }),
   type: varchar("type", { length: 100 }).notNull().default("Base Unit"),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// 31. Pharmacy Categories / Dosage Forms (Product Settings -> Categories Tab)
+export const pharmacyCategories = pgTable("pharmacy_categories", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  pharmacyId: integer("pharmacy_id")
+    .notNull()
+    .references(() => pharmacies.id, { onDelete: "cascade" }),
+  name: varchar("name", { length: 120 }).notNull(),
+  description: varchar("description", { length: 300 }),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// 32. Pharmacy Generic Names / Formulas (Product Settings -> Generics Tab)
+export const pharmacyGenerics = pgTable("pharmacy_generics", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  pharmacyId: integer("pharmacy_id")
+    .notNull()
+    .references(() => pharmacies.id, { onDelete: "cascade" }),
+  name: varchar("name", { length: 255 }).notNull(),
+  therapeuticClass: varchar("therapeutic_class", { length: 150 }),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// 33. Pharmacy Rack / Shelf & Cold-Storage Locations (Product Settings -> Racks Tab)
+export const pharmacyRacks = pgTable("pharmacy_racks", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  pharmacyId: integer("pharmacy_id")
+    .notNull()
+    .references(() => pharmacies.id, { onDelete: "cascade" }),
+  name: varchar("name", { length: 150 }).notNull(),
+  zone: varchar("zone", { length: 120 }).default("Room Temp"),
+  description: varchar("description", { length: 300 }),
   isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),

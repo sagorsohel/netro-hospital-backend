@@ -131,6 +131,9 @@ export const medicines = pgTable("medicines", {
   smallestUnit: varchar("smallest_unit", { length: 100 }).default("Tablet"),
   quantityPerBox: integer("quantity_per_box").default(10),
   quantityPerStrip: integer("quantity_per_strip").default(10),
+  boxesPerCarton: integer("boxes_per_carton").default(1),
+  packingSystemId: varchar("packing_system_id", { length: 64 }),
+  packingType: varchar("packing_type", { length: 100 }),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -647,9 +650,12 @@ export const pharmacyPackagingPresets = pgTable("pharmacy_packaging_presets", {
     .notNull()
     .references(() => pharmacies.id, { onDelete: "cascade" }),
   name: varchar("name", { length: 255 }).notNull(),
+  packingType: varchar("packing_type", { length: 100 }).notNull().default("Tablet"),
+  cartonUnit: varchar("carton_unit", { length: 100 }).notNull().default("Carton"),
   mainPackaging: varchar("main_packaging", { length: 100 }).notNull().default("Box"),
   subPackaging: varchar("sub_packaging", { length: 100 }).notNull().default("Strip"),
   smallestUnit: varchar("smallest_unit", { length: 100 }).notNull().default("Tablet"),
+  boxesPerCarton: integer("boxes_per_carton").notNull().default(1),
   quantityPerBox: integer("quantity_per_box").notNull().default(10),
   quantityPerStrip: integer("quantity_per_strip").notNull().default(10),
   isDefault: boolean("is_default").default(false),
@@ -719,4 +725,18 @@ export const pharmacySupplierPayments = pgTable("pharmacy_supplier_payments", {
   paymentMethod: varchar("payment_method", { length: 50 }).default("Cash"),
   note: varchar("note", { length: 500 }),
   createdAt: timestamp("created_at").defaultNow(),
+});
+
+// 30. Pharmacy Units (Product Settings -> Units Tab with Eng, Bn, Type)
+export const pharmacyUnits = pgTable("pharmacy_units", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  pharmacyId: integer("pharmacy_id")
+    .notNull()
+    .references(() => pharmacies.id, { onDelete: "cascade" }),
+  nameEn: varchar("name_en", { length: 100 }).notNull(),
+  nameBn: varchar("name_bn", { length: 100 }),
+  type: varchar("type", { length: 100 }).notNull().default("Base Unit"),
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
 });

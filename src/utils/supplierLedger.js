@@ -58,6 +58,8 @@ export const recordSupplierPurchaseEntry = async ({
   paidAmount = 0,
   paymentMethod = "Cash",
   notes = null,
+  createdById = null,
+  createdByName = null,
 }) => {
   const dateStr = (purchaseDate && String(purchaseDate).trim()) || new Date().toISOString().slice(0, 10);
   const voucherNo = `VOU-${dateStr.replace(/-/g, "")}`;
@@ -101,6 +103,8 @@ export const recordSupplierPurchaseEntry = async ({
       dueAmount: due.toFixed(2),
       paymentMethod: paymentMethod || "Cash",
       notes: notes ? String(notes).trim() : null,
+      createdById: createdById ? String(createdById).slice(0, 64) : null,
+      createdByName: createdByName ? String(createdByName).slice(0, 255) : null,
     })
     .returning();
 

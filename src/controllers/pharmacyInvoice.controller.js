@@ -1,6 +1,10 @@
 import { db } from "../db/index.js";
-import { pharmacyInvoices, medicines } from "../db/schema.js";
-import { eq, ilike, or, desc, sql } from "drizzle-orm";
+import { pharmacyInvoices, medicines, pharmacyUsers, pharmacyCustomers } from "../db/schema.js";
+import { getOptionalActor } from "../utils/actor.js";
+import { loadCostResolver, piecesOf } from "../utils/cost.js";
+
+export { piecesOf };
+import { eq, ilike, or, and, desc, sql, inArray } from "drizzle-orm";
 import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
@@ -13,7 +17,7 @@ import { ApiError } from "../utils/ApiError.js";
 export const getPharmacyInvoices = async (req, res, next) => {
   try {
     const { page, limit, offset } = getPagination(req.query, 12);
-    const { search, status } = req.query;
+    const { search, status, sellerId } = req.query;
 
     const conditions = [];
 
@@ -23,13 +27,26 @@ export const getPharmacyInvoices = async (req, res, next) => {
         or(
           ilike(pharmacyInvoices.invoiceNo, term),
           ilike(pharmacyInvoices.customerName, term),
-          ilike(pharmacyInvoices.phone, term)
+          ilike(pharmacyInvoices.phone, term),
+          ilike(pharmacyInvoices.sellerName, term)
         )
       );
     }
 
-    if (status && status !== "all") {
+    if (typeof sellerId === "string" && sellerId.trim()) {
+      conditions.push(eq(pharmacyInvoices.sellerId, sellerId.trim()));
+    }
+
+    if (status === "Due") {
+      // anything still owed (older sales may only have "Partial" as status)
+      conditions.push(or(sql`${pharmacyInvoices.dueAmount} > 0`, eq(pharmacyInvoices.status, "Partial"), eq(pharmacyInvoices.status, "Due")));
+    } else if (status === "Paid") {
+      conditions.push(and(eq(pharmacyInvoices.status, "Paid"), or(sql`${pharmacyInvoices.dueAmount} IS NULL`, sql`${pharmacyInvoices.dueAmount} <= 0`)));
+    } else if (status && status !== "all") {
       conditions.push(eq(pharmacyInvoices.status, status));
+    }
+    if (typeof req.query.customerId === "string" && req.query.customerId.trim()) {
+      conditions.push(eq(pharmacyInvoices.customerId, req.query.customerId.trim()));
     }
 
     const where = combineConditions(conditions);
@@ -74,6 +91,59 @@ export const getPharmacyInvoiceById = async (req, res, next) => {
   }
 };
 
+const money = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+
+/**
+ * Each medicine can carry a "max discount %". Checks that no line, and not the
+ * whole bill, gets more discount than its medicines allow.
+ */
+const checkDiscountLimits = async (items, discountAmount) => {
+  const ids = [...new Set(items.map((i) => i.medicineId).filter(Boolean))];
+  if (!ids.length) return;
+  const rows = await db
+    .select({ id: medicines.id, name: medicines.name, maxDiscountPercent: medicines.maxDiscountPercent })
+    .from(medicines)
+    .where(inArray(medicines.id, ids));
+  const limits = new Map(rows.map((r) => [r.id, r]));
+
+  let allowedTotal = 0;
+  let gross = 0;
+  for (const item of items) {
+    const lineGross = money(item.quantity) * money(item.unitPrice);
+    gross += lineGross;
+    const med = limits.get(item.medicineId);
+    const max = med?.maxDiscountPercent === null || med?.maxDiscountPercent === undefined ? null : money(med.maxDiscountPercent);
+    if (max === null) {
+      allowedTotal += lineGross;
+      continue;
+    }
+    const lineCap = (lineGross * max) / 100;
+    allowedTotal += lineCap;
+    const lineDiscount = lineGross - money(item.totalPrice);
+    if (item.totalPrice !== undefined && lineDiscount > lineCap + 0.01) {
+      throw ApiError.badRequest(`${med.name}: maximum discount is ${max}% (৳${lineCap.toFixed(2)}).`);
+    }
+  }
+  if (money(discountAmount) > Math.min(gross, allowedTotal) + 0.01) {
+    throw ApiError.badRequest(`Total discount is too high. Maximum allowed for these medicines is ৳${allowedTotal.toFixed(2)}.`);
+  }
+};
+
+/** Saves the real buying cost on every line, so profit stays right even if prices change later */
+const attachItemCosts = async (items) => {
+  const ids = [...new Set(items.map((i) => i.medicineId).filter(Boolean))];
+  if (!ids.length) return items;
+  const resolver = await loadCostResolver(ids);
+  return items.map((item) => {
+    if (!resolver.med(item.medicineId)) return item;
+    const unitCost = resolver.costOf(item.medicineId);
+    return { ...item, costPerPiece: Number(unitCost.toFixed(4)), costAmount: Number((unitCost * piecesOf(item)).toFixed(2)) };
+  });
+};
+
 /**
  * @desc Create pharmacy POS invoice and auto-decrement stock
  * @route POST /api/v1/pharmacy-invoices
@@ -90,11 +160,66 @@ export const createPharmacyInvoice = async (req, res, next) => {
       discountAmount = "0",
       discountPercentage = "0",
       grandTotal,
-      status = "Paid",
       whatsappSent = false,
       smsSent = false,
       items = [],
+      sellerId,
+      customerId,
+      paidAmount,
+      paymentMethod,
     } = req.body;
+
+    await checkDiscountLimits(items, discountAmount);
+    const itemsWithCost = await attachItemCosts(items);
+
+    // who sold it: the staff member chosen at the POS (must be an active user),
+    // otherwise whoever is logged in
+    const actor = await getOptionalActor(req);
+    let seller = null;
+    if (sellerId) {
+      const [u] = await db
+        .select({ id: pharmacyUsers.id, name: pharmacyUsers.name, role: pharmacyUsers.role, pharmacyId: pharmacyUsers.pharmacyId, isActive: pharmacyUsers.isActive })
+        .from(pharmacyUsers)
+        .where(eq(pharmacyUsers.id, String(sellerId)));
+      if (!u || !u.isActive) throw ApiError.badRequest("The selected seller is not an active staff member.");
+      if (actor?.pharmacyId && u.pharmacyId !== actor.pharmacyId) throw ApiError.badRequest("The selected seller belongs to another pharmacy.");
+      seller = u;
+    } else if (actor) {
+      seller = actor;
+    }
+
+    // ---- customer & money (paid now / still owed)
+    const pharmacyId = Number(actor?.pharmacyId || req.body.pharmacyId || 1001);
+    const total = Math.max(0, money(grandTotal));
+    const hasPaid = paidAmount !== undefined && paidAmount !== null && paidAmount !== "";
+    const paid = Math.min(total, Math.max(0, hasPaid ? money(paidAmount) : total));
+    const due = Math.round((total - paid) * 100) / 100;
+
+    let customer = null;
+    if (customerId) {
+      [customer] = await db
+        .select()
+        .from(pharmacyCustomers)
+        .where(and(eq(pharmacyCustomers.id, String(customerId)), eq(pharmacyCustomers.pharmacyId, pharmacyId)));
+      if (!customer) throw ApiError.badRequest("The selected customer was not found in this pharmacy.");
+    }
+    if (!customer && memberId) {
+      [customer] = await db
+        .select()
+        .from(pharmacyCustomers)
+        .where(and(eq(pharmacyCustomers.customerCode, String(memberId)), eq(pharmacyCustomers.pharmacyId, pharmacyId)));
+    }
+    const cleanPhone = String(phone || "").trim();
+    if (!customer && cleanPhone && cleanPhone !== "01700000000") {
+      [customer] = await db
+        .select()
+        .from(pharmacyCustomers)
+        .where(and(eq(pharmacyCustomers.phone, cleanPhone), eq(pharmacyCustomers.pharmacyId, pharmacyId)));
+    }
+    if (due > 0 && !customer) {
+      throw ApiError.badRequest("To keep a due (বাকি), choose the customer or add their name and phone first.");
+    }
+    const status = due <= 0 ? "Paid" : paid > 0 ? "Partial" : "Due";
 
     const invoiceNo = `PHARM-${Date.now().toString().slice(-6)}`;
 
@@ -115,16 +240,27 @@ export const createPharmacyInvoice = async (req, res, next) => {
           discountPercentage: String(discountPercentage),
           grandTotal: String(grandTotal),
           status,
+          pharmacyId,
+          customerId: customer?.id || null,
+          paidAmount: paid.toFixed(2),
+          dueAmount: due.toFixed(2),
+          paymentMethod: paymentMethod ? String(paymentMethod).slice(0, 50) : null,
           whatsappSent: Boolean(whatsappSent),
           smsSent: Boolean(smsSent),
-          items,
+          items: itemsWithCost,
+          sellerId: seller?.id ? String(seller.id) : null,
+          sellerName: seller?.name || null,
+          sellerRole: seller?.role || null,
+          createdById: actor?.id ? String(actor.id) : null,
+          createdByName: actor?.name || null,
         })
         .returning();
 
       // Decrement stock for sold medicines
       for (const item of items) {
         if (item.medicineId && item.quantity) {
-          const qtyInPieces = Number(item.quantity);
+          // strips are sold as N strips but stock is kept in pieces
+          const qtyInPieces = Number(item.piecesDeducted) || Number(item.quantity);
           await tx
             .update(medicines)
             .set({
@@ -132,6 +268,17 @@ export const createPharmacyInvoice = async (req, res, next) => {
             })
             .where(eq(medicines.id, item.medicineId));
         }
+      }
+
+      if (customer) {
+        await tx
+          .update(pharmacyCustomers)
+          .set({
+            totalOrders: sql`COALESCE(${pharmacyCustomers.totalOrders}, 0) + 1`,
+            totalSpent: sql`COALESCE(${pharmacyCustomers.totalSpent}, 0) + ${total}`,
+            updatedAt: new Date(),
+          })
+          .where(eq(pharmacyCustomers.id, customer.id));
       }
 
       return invoice;

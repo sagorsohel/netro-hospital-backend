@@ -1,7 +1,7 @@
 import jwt from "jsonwebtoken";
 import { db } from "../db/index.js";
-import { medicines } from "../db/schema.js";
-import { eq, ilike, or, desc, sql, lte } from "drizzle-orm";
+import { medicines, pharmacySupplierPurchases, pharmacySuppliers } from "../db/schema.js";
+import { eq, ilike, or, desc, sql, lte, and } from "drizzle-orm";
 import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
@@ -11,6 +11,55 @@ import {
   resolveSupplierForMedicine,
   recordSupplierPurchaseEntry,
 } from "../utils/supplierLedger.js";
+import { nextAutoSku, resolveSku } from "../utils/sku.js";
+import { actorStamp } from "../utils/actor.js";
+
+const cleanText = (v, max) => {
+  if (v === undefined) return undefined;
+  const s = v === null ? "" : String(v).trim();
+  return s ? s.slice(0, max) : null;
+};
+
+/** "" / null -> null (no limit); otherwise a number 0-100 */
+const parseMaxDiscount = (v) => {
+  if (v === undefined) return undefined;
+  if (v === null || v === "") return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0 || n > 100) {
+    throw ApiError.badRequest("Max discount must be between 0 and 100 %.");
+  }
+  return n.toFixed(2);
+};
+
+const isHttpUrl = (v) => /^https?:\/\/\S+$/i.test(String(v || ""));
+
+/** product photo: "" / null -> null; must be an http(s) link */
+const parseImageUrl = (v) => {
+  if (v === undefined) return undefined;
+  if (v === null || String(v).trim() === "") return null;
+  const url = String(v).trim();
+  if (!isHttpUrl(url) || url.length > 500) throw ApiError.badRequest("Product photo link is not valid.");
+  return url;
+};
+
+/** documents: up to 10 uploaded files [{ url, name, size, mimetype }] */
+const parseDocuments = (v) => {
+  if (v === undefined) return undefined;
+  if (v === null || v === "") return [];
+  if (!Array.isArray(v)) throw ApiError.badRequest("Documents must be a list.");
+  if (v.length > 10) throw ApiError.badRequest("You can attach at most 10 documents.");
+  return v.map((d) => {
+    if (!d || !isHttpUrl(d.url)) throw ApiError.badRequest("A document link is not valid.");
+    return {
+      url: String(d.url).trim().slice(0, 500),
+      name: String(d.name || "Document").trim().slice(0, 200),
+      size: Number.isFinite(Number(d.size)) ? Number(d.size) : null,
+      mimetype: d.mimetype ? String(d.mimetype).slice(0, 100) : null,
+    };
+  });
+};
+
+const isUniqueViolation = (err) => (err?.code || err?.cause?.code) === "23505";
 
 const extractOptionalPharmacyId = (req) => {
   if (req.actor?.pharmacyId) return Number(req.actor.pharmacyId);
@@ -48,7 +97,8 @@ export const getMedicines = async (req, res, next) => {
           ilike(medicines.generic, term),
           ilike(medicines.category, term),
           ilike(medicines.batchNo, term),
-          ilike(medicines.supplier, term)
+          ilike(medicines.supplier, term),
+          eq(medicines.sku, String(search).trim())
         )
       );
     }
@@ -93,7 +143,26 @@ export const getMedicineById = async (req, res, next) => {
     const { id } = req.params;
     const [item] = await db.select().from(medicines).where(eq(medicines.id, id));
     if (!item) throw ApiError.notFound("Medicine not found.");
-    res.json({ success: true, data: item });
+
+    // Every stock-in of this medicine (newest first) with its supplier
+    const purchases = await db
+      .select({
+        purchase: pharmacySupplierPurchases,
+        supplierName: pharmacySuppliers.companyName,
+        supplierPhone: pharmacySuppliers.phone,
+      })
+      .from(pharmacySupplierPurchases)
+      .leftJoin(pharmacySuppliers, eq(pharmacySuppliers.id, pharmacySupplierPurchases.supplierId))
+      .where(eq(pharmacySupplierPurchases.medicineId, id))
+      .orderBy(desc(pharmacySupplierPurchases.purchaseDate), desc(pharmacySupplierPurchases.createdAt));
+
+    res.json({
+      success: true,
+      data: {
+        ...item,
+        purchases: purchases.map((r) => ({ ...r.purchase, supplierName: r.supplierName, supplierPhone: r.supplierPhone })),
+      },
+    });
   } catch (error) {
     next(error);
   }
@@ -135,7 +204,22 @@ export const createMedicine = async (req, res, next) => {
       purchaseDate,
       purchaseNotes,
       branch = "Main Hospital Pharmacy",
+      sku: requestedSku,
+      boxSellingPrice,
+      dosageRuleId,
+      dosageRule,
+      dosageInstruction,
+      dosageNote,
+      maxDiscountPercent,
+      imageUrl,
+      documents,
     } = req.body;
+
+    if (!name || !String(name).trim()) throw ApiError.badRequest("Medicine name is required.");
+    if (!generic || !String(generic).trim()) throw ApiError.badRequest("Generic name is required.");
+    if (unitSellingPrice === undefined || unitSellingPrice === "" || Number(unitSellingPrice) < 0) {
+      throw ApiError.badRequest("A valid selling price per unit is required.");
+    }
 
     const pharmacyId = extractOptionalPharmacyId(req);
 
@@ -160,12 +244,33 @@ export const createMedicine = async (req, res, next) => {
         ? Number(req.body.totalPieces)
         : calculatedTotal;
 
-    const unitBoxCost = Math.max(0, parseFloat(String(purchasePricePerBox || 0)) || 0);
+    let unitBoxCost = Math.max(0, parseFloat(String(purchasePricePerBox || 0)) || 0);
+    // only the total bill was typed: the buying price per box is bill ÷ boxes (otherwise profit thinks it was free)
+    const billTyped = Math.max(0, parseFloat(String(totalPurchaseAmount ?? 0)) || 0);
+    if (unitBoxCost === 0 && billTyped > 0 && finalBoxQty > 0) {
+      unitBoxCost = Number((billTyped / finalBoxQty).toFixed(2));
+    }
 
-    const [created] = await db
+    // 13-digit SKU: the scanned manufacturer barcode, or an auto in-store code
+    const autoSku = !String(requestedSku ?? "").trim();
+    let sku = await resolveSku(requestedSku);
+
+    const insertMedicine = (skuValue) => db
       .insert(medicines)
       .values({
         id: generateId("med"),
+        sku: skuValue,
+        boxSellingPrice:
+          boxSellingPrice !== undefined && boxSellingPrice !== ""
+            ? String(Math.max(0, Number(boxSellingPrice) || 0).toFixed(2))
+            : String((Number(stripSellingPrice || Number(unitSellingPrice) * finalQuantityPerStrip) * finalQuantityPerBox).toFixed(2)),
+        dosageRuleId: dosageRuleId || null,
+        dosageRule: cleanText(dosageRule, 150) ?? null,
+        dosageInstruction: cleanText(dosageInstruction, 300) ?? null,
+        dosageNote: cleanText(dosageNote, 500) ?? null,
+        maxDiscountPercent: parseMaxDiscount(maxDiscountPercent) ?? null,
+        imageUrl: parseImageUrl(imageUrl) ?? null,
+        documents: parseDocuments(documents) ?? [],
         name,
         generic,
         category,
@@ -194,10 +299,27 @@ export const createMedicine = async (req, res, next) => {
       })
       .returning();
 
+    let created;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        [created] = await insertMedicine(sku);
+        break;
+      } catch (err) {
+        // two people saving at the same moment can pick the same auto SKU — take the next one
+        if (autoSku && isUniqueViolation(err) && attempt < 4) {
+          sku = await nextAutoSku();
+          continue;
+        }
+        if (isUniqueViolation(err)) throw ApiError.conflict(`SKU ${sku} is already used by another medicine.`);
+        throw err;
+      }
+    }
+
     // Automatically calculate & record Supplier Purchase Ledger entry for that date
     let supplierPurchase = null;
     if (matchedSupplier) {
       supplierPurchase = await recordSupplierPurchaseEntry({
+      ...(await actorStamp(req)),
         pharmacyId,
         supplierId: matchedSupplier.id,
         medicineId: created.id,
@@ -284,6 +406,23 @@ export const updateMedicine = async (req, res, next) => {
       }
     }
 
+    // SKU can be changed (e.g. to the manufacturer's barcode) but must stay valid & unique
+    delete updates.id;
+    delete updates.createdAt;
+    if (updates.sku !== undefined) {
+      updates.sku = await resolveSku(updates.sku, { exceptId: id });
+    }
+    for (const [key, max] of [["dosageRule", 150], ["dosageInstruction", 300], ["dosageNote", 500]]) {
+      if (updates[key] !== undefined) updates[key] = cleanText(updates[key], max);
+    }
+    if (updates.dosageRuleId === "") updates.dosageRuleId = null;
+    if (updates.maxDiscountPercent !== undefined) updates.maxDiscountPercent = parseMaxDiscount(updates.maxDiscountPercent);
+    if (updates.imageUrl !== undefined) updates.imageUrl = parseImageUrl(updates.imageUrl);
+    if (updates.documents !== undefined) updates.documents = parseDocuments(updates.documents);
+    if (updates.boxSellingPrice !== undefined) {
+      updates.boxSellingPrice = String(Math.max(0, Number(updates.boxSellingPrice) || 0).toFixed(2));
+    }
+
     const pharmacyId = extractOptionalPharmacyId(req);
     if (updates.supplier !== undefined || updates.supplierId !== undefined) {
       const matched = await resolveSupplierForMedicine({
@@ -317,6 +456,7 @@ export const updateMedicine = async (req, res, next) => {
         const qBox = Number(updated.quantityPerBox || updated.packetPerCarton || 10);
         const qStrip = Number(updated.quantityPerStrip || updated.piecePerPacket || 10);
         await recordSupplierPurchaseEntry({
+      ...(await actorStamp(req)),
           pharmacyId,
           supplierId: matched.id,
           medicineId: updated.id,
@@ -361,3 +501,135 @@ export const deleteMedicine = async (req, res, next) => {
   }
 };
 
+
+/**
+ * @desc Preview the next auto SKU (shown on the add screen; assigned for real on save)
+ * @route GET /api/v1/medicines/sku/next
+ */
+export const getNextSku = async (req, res, next) => {
+  try {
+    res.json({ success: true, data: { sku: await nextAutoSku() } });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc Find a medicine by scanned barcode / SKU (POS scanning)
+ * @route GET /api/v1/medicines/sku/:sku
+ */
+export const getMedicineBySku = async (req, res, next) => {
+  try {
+    const code = String(req.params.sku || "").trim();
+    const [item] = await db.select().from(medicines).where(eq(medicines.sku, code));
+    if (!item) throw ApiError.notFound(`No medicine with barcode ${code}.`);
+    res.json({ success: true, data: item });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc Add stock to an existing medicine (by box, strip or piece) and record the
+ *       purchase in the supplier ledger (total / paid / due are worked out here).
+ * @route POST /api/v1/medicines/:id/restock
+ */
+export const restockMedicine = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const {
+      unitType = "box",
+      quantity,
+      supplierId,
+      purchasePricePerBox,
+      totalAmount,
+      paidAmount = 0,
+      paymentMethod = "Cash",
+      purchaseDate,
+      batchNo,
+      expiryDate,
+      notes,
+    } = req.body;
+
+    const [med] = await db.select().from(medicines).where(eq(medicines.id, id));
+    if (!med) throw ApiError.notFound("Medicine not found.");
+
+    if (!["box", "strip", "piece"].includes(unitType)) throw ApiError.badRequest("Unit must be box, strip or piece.");
+    const qty = Number(quantity);
+    if (!Number.isInteger(qty) || qty <= 0) throw ApiError.badRequest("Quantity must be a whole number above 0.");
+    if (!supplierId) throw ApiError.badRequest("Choose the supplier you bought from.");
+    if (purchaseDate && !/^\d{4}-\d{2}-\d{2}$/.test(String(purchaseDate))) throw ApiError.badRequest("Purchase date must be YYYY-MM-DD.");
+    if (expiryDate && !/^\d{4}-\d{2}-\d{2}$/.test(String(expiryDate))) throw ApiError.badRequest("Expiry date must be YYYY-MM-DD.");
+
+    const pharmacyId = extractOptionalPharmacyId(req) || 1001;
+    const supplier = await resolveSupplierForMedicine({ pharmacyId, supplierId });
+    if (!supplier) throw ApiError.badRequest("Supplier not found.");
+
+    const perStrip = Math.max(1, Number(med.quantityPerStrip || med.piecePerPacket) || 1);
+    const perBox = Math.max(1, Number(med.quantityPerBox || med.packetPerCarton) || 1); // strips per box
+    const piecesPerBox = perStrip * perBox;
+    const piecesPerUnit = unitType === "box" ? piecesPerBox : unitType === "strip" ? perStrip : 1;
+    const addedPieces = qty * piecesPerUnit;
+
+    // new price per box (blank = keep the previous price)
+    const hasNewPrice = purchasePricePerBox !== undefined && purchasePricePerBox !== null && purchasePricePerBox !== "";
+    let boxPrice = hasNewPrice ? Number(purchasePricePerBox) : Number(med.purchasePricePerBox || 0);
+    if (!Number.isFinite(boxPrice) || boxPrice < 0) throw ApiError.badRequest("Purchase price is not valid.");
+
+    const autoTotal = Number(((addedPieces / piecesPerBox) * boxPrice).toFixed(2));
+    const hasTotal = totalAmount !== undefined && totalAmount !== null && totalAmount !== "";
+    const bill = hasTotal ? Number(totalAmount) : autoTotal;
+    if (!Number.isFinite(bill) || bill < 0) throw ApiError.badRequest("Total bill is not valid.");
+    const paid = Number(paidAmount) || 0;
+    if (paid < 0 || paid > bill + 0.001) throw ApiError.badRequest("Paid amount cannot be more than the total bill.");
+    // only the bill was given: work the box price out from it
+    if (boxPrice === 0 && bill > 0) boxPrice = Number(((bill / addedPieces) * piecesPerBox).toFixed(2));
+
+    const newTotalPieces = Number(med.totalPieces || 0) + addedPieces;
+    const updates = {
+      totalPieces: newTotalPieces,
+      cartonQty: Math.floor(newTotalPieces / piecesPerBox),
+      purchasePricePerBox: boxPrice.toFixed(2),
+      supplierId: supplier.id,
+      supplier: supplier.companyName,
+    };
+    if (batchNo && String(batchNo).trim()) updates.batchNo = String(batchNo).trim().slice(0, 50);
+    if (expiryDate) updates.expiryDate = String(expiryDate);
+
+    const [updated] = await db.update(medicines).set(updates).where(eq(medicines.id, id)).returning();
+
+    const unitLabel =
+      unitType === "box" ? med.mainPackaging || "Box" : unitType === "strip" ? med.subPackaging || "Strip" : med.smallestUnit || "Piece";
+    const purchase = await recordSupplierPurchaseEntry({
+      ...(await actorStamp(req)),
+      pharmacyId,
+      supplierId: supplier.id,
+      medicineId: med.id,
+      medicineName: med.name,
+      generic: med.generic,
+      batchNo: updated.batchNo,
+      purchaseDate,
+      boxQty: Math.floor(addedPieces / piecesPerBox),
+      quantityPerBox: perBox,
+      quantityPerStrip: perStrip,
+      totalPieces: addedPieces,
+      mainPackaging: med.mainPackaging,
+      subPackaging: med.subPackaging,
+      smallestUnit: med.smallestUnit,
+      purchasePricePerBox: boxPrice,
+      totalAmount: bill,
+      paidAmount: paid,
+      paymentMethod,
+      notes: [`Restock: ${qty} ${unitLabel}`, notes && String(notes).trim()].filter(Boolean).join(" — "),
+    });
+
+    res.status(201).json({
+      success: true,
+      message: `${qty} ${unitLabel} added to ${med.name}.`,
+      data: updated,
+      purchase,
+    });
+  } catch (error) {
+    next(error);
+  }
+};

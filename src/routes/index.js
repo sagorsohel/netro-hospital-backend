@@ -30,7 +30,13 @@ import {
   categoryRoutes,
   genericRoutes,
   rackRoutes,
+  dosageRuleRoutes,
 } from "./pharmacyCatalog.routes.js";
+import pharmacyPurchaseRoutes from "./pharmacyPurchase.routes.js";
+import pharmacyUploadRoutes from "./pharmacyUpload.routes.js";
+import pharmacyReportRoutes from "./pharmacyReport.routes.js";
+import pharmacyExpenseRoutes from "./pharmacyExpense.routes.js";
+import pharmacySellerRoutes from "./pharmacySeller.routes.js";
 
 // API v1 — mounted at /api/v1 in app.js
 const router = Router();
@@ -70,6 +76,14 @@ router.use("/pharmacies/:pharmacyId/generics", genericRoutes);
 router.use("/pharmacy-generics", genericRoutes);
 router.use("/pharmacies/:pharmacyId/racks", rackRoutes);
 router.use("/pharmacy-racks", rackRoutes);
+router.use("/pharmacies/:pharmacyId/dosage-rules", dosageRuleRoutes);
+router.use("/pharmacy-dosage-rules", dosageRuleRoutes);
+router.use("/pharmacies/:pharmacyId/purchases", pharmacyPurchaseRoutes);
+router.use("/pharmacy-purchases", pharmacyPurchaseRoutes);
+router.use("/pharmacy-uploads", pharmacyUploadRoutes);
+router.use("/pharmacy-reports", pharmacyReportRoutes);
+router.use("/pharmacy-expenses", pharmacyExpenseRoutes);
+router.use("/pharmacy-sellers", pharmacySellerRoutes);
 router.use("/pharmacies", pharmacyRoutes);
 router.use("/medicines", medicineRoutes);
 router.use("/pharmacy-invoices", pharmacyInvoiceRoutes);

@@ -9,6 +9,7 @@ import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
 import { ApiError } from "../utils/ApiError.js";
+import { actorStamp } from "../utils/actor.js";
 import {
   allocateSupplierPayment,
   buildSupplierHistoryData,
@@ -368,6 +369,7 @@ export const createPharmacySupplierPurchase = async (req, res, next) => {
       pharmacyId,
       supplierId: id,
       ...req.body,
+      ...(await actorStamp(req)), // after the body so it can't be faked
     });
 
     res.status(201).json({

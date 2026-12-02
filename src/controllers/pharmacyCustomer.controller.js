@@ -1,6 +1,7 @@
 import { db } from "../db/index.js";
-import { pharmacyCustomers } from "../db/schema.js";
-import { eq, and, ilike, or, desc, sql } from "drizzle-orm";
+import { pharmacyCustomers, pharmacyInvoices as I, pharmacyCustomerPayments as CP } from "../db/schema.js";
+import { eq, and, ilike, or, desc, asc, sql, gt } from "drizzle-orm";
+import { actorStamp } from "../utils/actor.js";
 import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
@@ -23,6 +24,8 @@ export const getPharmacyCustomers = async (req, res, next) => {
     const pharmacyId = resolvePharmacyId(req);
     const { page, limit, offset } = getPagination(req.query, 20);
     const { search, isActive } = req.query;
+    const hasDue = req.query.hasDue === "true" || req.query.hasDue === true;
+    const sort = ["due", "bought", "recent", "name"].includes(req.query.sort) ? req.query.sort : "newest";
 
     // Strict pharmacy boundary
     const conditions = [eq(pharmacyCustomers.pharmacyId, pharmacyId)];
@@ -42,23 +45,84 @@ export const getPharmacyCustomers = async (req, res, next) => {
       conditions.push(eq(pharmacyCustomers.isActive, isActive === "true" || isActive === true));
     }
 
+    // what each customer bought / still owes, from their invoices
+    const st = db
+      .select({
+        customerId: sql`${I.customerId}`.as("st_customer_id"),
+        invoices: sql`count(*)`.as("st_invoices"),
+        bought: sql`coalesce(sum(${I.grandTotal}), 0)`.as("st_bought"),
+        due: sql`coalesce(sum(greatest(${I.dueAmount}, 0)), 0)`.as("st_due"),
+        lastAt: sql`max(${I.createdAt})`.as("st_last_at"),
+      })
+      .from(I)
+      .where(sql`${I.customerId} is not null`)
+      .groupBy(I.customerId)
+      .as("st");
+
+    if (hasDue) conditions.push(sql`coalesce(${st.due}, 0) > 0`);
     const where = combineConditions(conditions);
 
-    const [list, [{ total }]] = await Promise.all([
+    const order =
+      sort === "due"
+        ? [desc(sql`coalesce(${st.due}, 0)`), asc(pharmacyCustomers.name)]
+        : sort === "bought"
+          ? [desc(sql`coalesce(${st.bought}, 0)`)]
+          : sort === "recent"
+            ? [sql`${st.lastAt} desc nulls last`]
+            : sort === "name"
+              ? [asc(pharmacyCustomers.name)]
+              : [desc(pharmacyCustomers.createdAt)];
+
+    const [rows, [{ total }], [sum]] = await Promise.all([
       db
-        .select()
+        .select({
+          customer: pharmacyCustomers,
+          invoices: sql`coalesce(${st.invoices}, 0)`.mapWith(Number),
+          bought: sql`coalesce(${st.bought}, 0)`.mapWith(Number),
+          due: sql`coalesce(${st.due}, 0)`.mapWith(Number),
+          lastPurchaseAt: st.lastAt,
+        })
         .from(pharmacyCustomers)
+        .leftJoin(st, eq(st.customerId, pharmacyCustomers.id))
         .where(where)
-        .orderBy(desc(pharmacyCustomers.createdAt))
+        .orderBy(...order)
         .limit(limit)
         .offset(offset),
-      db.select({ total: sql`count(*)`.mapWith(Number) }).from(pharmacyCustomers).where(where),
+      db
+        .select({ total: sql`count(*)`.mapWith(Number) })
+        .from(pharmacyCustomers)
+        .leftJoin(st, eq(st.customerId, pharmacyCustomers.id))
+        .where(where),
+      db
+        .select({
+          customers: sql`count(*)`.mapWith(Number),
+          withDue: sql`count(*) filter (where coalesce(${st.due}, 0) > 0)`.mapWith(Number),
+          totalDue: sql`coalesce(sum(${st.due}), 0)`.mapWith(Number),
+          totalBought: sql`coalesce(sum(${st.bought}), 0)`.mapWith(Number),
+        })
+        .from(pharmacyCustomers)
+        .leftJoin(st, eq(st.customerId, pharmacyCustomers.id))
+        .where(eq(pharmacyCustomers.pharmacyId, pharmacyId)),
     ]);
 
+    const r2 = (n) => Math.round(Number(n || 0) * 100) / 100;
     res.json({
       success: true,
-      data: list,
+      data: rows.map((r) => ({
+        ...r.customer,
+        invoices: r.invoices,
+        bought: r2(r.bought),
+        due: r2(r.due),
+        paid: r2(r.bought - r.due),
+        lastPurchaseAt: r.lastPurchaseAt,
+      })),
       pagination: buildPaginationMeta(total, page, limit),
+      summary: {
+        customers: sum?.customers || 0,
+        withDue: sum?.withDue || 0,
+        totalDue: r2(sum?.totalDue),
+        totalBought: r2(sum?.totalBought),
+      },
     });
   } catch (error) {
     next(error);
@@ -265,3 +329,225 @@ export const deletePharmacyCustomer = async (req, res, next) => {
   }
 };
 
+const money = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+};
+const r2 = (n) => Math.round(n * 100) / 100;
+
+/** Load one customer of this pharmacy or 404 */
+const findCustomer = async (pharmacyId, id) => {
+  const [customer] = await db
+    .select()
+    .from(pharmacyCustomers)
+    .where(and(eq(pharmacyCustomers.pharmacyId, pharmacyId), eq(pharmacyCustomers.id, id)));
+  if (!customer) throw ApiError.notFound("Customer not found in this pharmacy.");
+  return customer;
+};
+
+/**
+ * @desc Everything about one customer: every purchase (what they bought), every due taken and
+ *       every due settled, as one timeline with the running due balance.
+ * @route GET /api/v1/pharmacy-customers/:id/history
+ */
+export const getCustomerHistory = async (req, res, next) => {
+  try {
+    const pharmacyId = resolvePharmacyId(req);
+    const customer = await findCustomer(pharmacyId, req.params.id);
+
+    const [invoices, payments] = await Promise.all([
+      db.select().from(I).where(eq(I.customerId, customer.id)).orderBy(asc(I.createdAt)),
+      db.select().from(CP).where(and(eq(CP.customerId, customer.id), eq(CP.pharmacyId, pharmacyId))).orderBy(asc(CP.createdAt)),
+    ]);
+
+    // how much of each invoice was settled later (so we know what was paid at the counter)
+    const settledLater = new Map();
+    for (const p of payments) {
+      for (const a of Array.isArray(p.allocations) ? p.allocations : []) {
+        settledLater.set(a.invoiceId, (settledLater.get(a.invoiceId) || 0) + money(a.amount));
+      }
+    }
+
+    const sales = invoices.map((inv) => {
+      const total = money(inv.grandTotal);
+      const recorded = inv.paidAmount !== null && inv.paidAmount !== undefined;
+      const paidNow = recorded ? money(inv.paidAmount) : total;
+      const later = settledLater.get(inv.id) || 0;
+      const paidAtCounter = Math.max(0, r2(paidNow - later));
+      return {
+        id: inv.id,
+        invoiceNo: inv.invoiceNo,
+        createdAt: inv.createdAt,
+        total: r2(total),
+        discount: r2(money(inv.discountAmount)),
+        paidAtCounter,
+        dueTaken: r2(total - paidAtCounter),
+        paid: r2(paidNow),
+        due: recorded ? r2(money(inv.dueAmount)) : 0,
+        dueRecorded: recorded,
+        status: inv.status,
+        paymentMethod: inv.paymentMethod,
+        sellerName: inv.sellerName,
+        items: (Array.isArray(inv.items) ? inv.items : []).map((it) => ({
+          medicineId: it.medicineId || null,
+          name: it.name,
+          generic: it.generic || null,
+          unitType: it.unitType || "piece",
+          quantity: money(it.quantity),
+          unitPrice: r2(money(it.unitPrice)),
+          totalPrice: r2(money(it.totalPrice)),
+        })),
+      };
+    });
+
+    // timeline oldest → newest with running due, returned newest first
+    const events = [
+      ...sales.map((s) => ({ kind: "sale", at: new Date(s.createdAt).getTime(), sale: s })),
+      ...payments.map((p) => ({ kind: "payment", at: new Date(p.createdAt).getTime(), payment: p })),
+    ].sort((a, b) => a.at - b.at);
+    let balance = 0;
+    const timeline = events.map((e) => {
+      if (e.kind === "sale") {
+        balance = r2(balance + e.sale.dueTaken);
+        return {
+          type: "SALE",
+          date: e.sale.createdAt,
+          invoiceId: e.sale.id,
+          invoiceNo: e.sale.invoiceNo,
+          total: e.sale.total,
+          paid: e.sale.paidAtCounter,
+          dueAdded: e.sale.dueTaken,
+          itemsCount: e.sale.items.length,
+          sellerName: e.sale.sellerName,
+          balance,
+        };
+      }
+      const amt = money(e.payment.amount);
+      balance = r2(balance - amt);
+      return {
+        type: "PAYMENT",
+        date: e.payment.createdAt,
+        paymentDate: e.payment.paymentDate,
+        receiptNo: e.payment.receiptNo,
+        amount: r2(amt),
+        paymentMethod: e.payment.paymentMethod,
+        note: e.payment.note,
+        allocations: e.payment.allocations || [],
+        createdByName: e.payment.createdByName,
+        balance,
+      };
+    });
+
+    const bought = sales.reduce((a, s) => a + s.total, 0);
+    const due = sales.reduce((a, s) => a + s.due, 0);
+    const settled = payments.reduce((a, p) => a + money(p.amount), 0);
+    const items = new Map();
+    for (const s of sales) {
+      for (const it of s.items) {
+        const k = it.medicineId || it.name;
+        const row = items.get(k) || { medicineId: it.medicineId, name: it.name, times: 0, amount: 0 };
+        row.times += 1;
+        row.amount += it.totalPrice;
+        items.set(k, row);
+      }
+    }
+
+    res.json({
+      success: true,
+      data: {
+        customer,
+        summary: {
+          invoices: sales.length,
+          bought: r2(bought),
+          paid: r2(bought - due),
+          due: r2(due),
+          dueTakenTotal: r2(sales.reduce((a, s) => a + s.dueTaken, 0)),
+          settledTotal: r2(settled),
+          payments: payments.length,
+          firstPurchaseAt: sales[0]?.createdAt || null,
+          lastPurchaseAt: sales[sales.length - 1]?.createdAt || null,
+          unrecordedDueInvoices: sales.filter((s) => !s.dueRecorded).length,
+        },
+        sales: [...sales].reverse(),
+        payments: [...payments].reverse(),
+        timeline: timeline.reverse(),
+        favourites: [...items.values()].sort((a, b) => b.times - a.times).slice(0, 8).map((x) => ({ ...x, amount: r2(x.amount) })),
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc Settle (part of) a customer's due. The money goes to the oldest unpaid invoices first,
+ *       or only to one invoice when invoiceId is given.
+ * @route POST /api/v1/pharmacy-customers/:id/payments  { amount, paymentMethod?, note?, paymentDate?, invoiceId? }
+ */
+export const settleCustomerDue = async (req, res, next) => {
+  try {
+    const pharmacyId = resolvePharmacyId(req);
+    const customer = await findCustomer(pharmacyId, req.params.id);
+    const amount = r2(money(req.body?.amount));
+    if (!(amount > 0)) throw ApiError.badRequest("Enter an amount more than 0.");
+    const paymentDate = String(req.body?.paymentDate || "").trim();
+    if (paymentDate && !/^\d{4}-\d{2}-\d{2}$/.test(paymentDate)) throw ApiError.badRequest("Payment date must be YYYY-MM-DD.");
+    const paymentMethod = String(req.body?.paymentMethod || "Cash").slice(0, 50);
+    const note = req.body?.note ? String(req.body.note).trim().slice(0, 500) : null;
+    const invoiceId = req.body?.invoiceId ? String(req.body.invoiceId) : null;
+    const stamp = await actorStamp(req);
+
+    const result = await db.transaction(async (tx) => {
+      const conds = [eq(I.customerId, customer.id), gt(I.dueAmount, "0")];
+      if (invoiceId) conds.push(eq(I.id, invoiceId));
+      const open = await tx.select().from(I).where(and(...conds)).orderBy(asc(I.createdAt));
+      const totalDue = r2(open.reduce((a, i) => a + money(i.dueAmount), 0));
+      if (totalDue <= 0) throw ApiError.badRequest(invoiceId ? "This invoice has no due." : "This customer has no due to settle.");
+      if (amount > totalDue + 0.001) throw ApiError.badRequest(`Amount is more than the due (৳${totalDue.toFixed(2)}).`);
+
+      let left = amount;
+      const allocations = [];
+      for (const inv of open) {
+        if (left <= 0) break;
+        const take = r2(Math.min(left, money(inv.dueAmount)));
+        const newDue = r2(money(inv.dueAmount) - take);
+        await tx
+          .update(I)
+          .set({
+            paidAmount: r2(money(inv.paidAmount) + take).toFixed(2),
+            dueAmount: newDue.toFixed(2),
+            status: newDue <= 0 ? "Paid" : "Partial",
+          })
+          .where(eq(I.id, inv.id));
+        allocations.push({ invoiceId: inv.id, invoiceNo: inv.invoiceNo, amount: take, dueBefore: r2(money(inv.dueAmount)), dueAfter: newDue });
+        left = r2(left - take);
+      }
+
+      const today = paymentDate || new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10);
+      const [payment] = await tx
+        .insert(CP)
+        .values({
+          id: generateId("cpay"),
+          pharmacyId,
+          customerId: customer.id,
+          receiptNo: `CPAY-${today.replace(/-/g, "")}-${Math.floor(1000 + Math.random() * 9000)}`,
+          paymentDate: today,
+          amount: amount.toFixed(2),
+          paymentMethod,
+          note,
+          allocations,
+          ...stamp,
+        })
+        .returning();
+      return { payment, dueLeft: r2(totalDue - amount) };
+    });
+
+    res.status(201).json({
+      success: true,
+      message: `৳${amount.toFixed(2)} received from ${customer.name}.`,
+      data: result,
+    });
+  } catch (error) {
+    next(error);
+  }
+};

@@ -135,6 +135,20 @@ export const medicines = pgTable("medicines", {
   packingSystemId: varchar("packing_system_id", { length: 64 }),
   packingType: varchar("packing_type", { length: 100 }),
   rackLocation: varchar("rack_location", { length: 150 }),
+  // 13-digit EAN-13 code (auto-generated "2..." in-store code, or the manufacturer's barcode)
+  sku: varchar("sku", { length: 13 }).unique(),
+  boxSellingPrice: numeric("box_selling_price", { precision: 12, scale: 2 }),
+  // How to take it (from Product Settings -> Dosage Rules), e.g. "1+0+1" / "After meal"
+  dosageRuleId: varchar("dosage_rule_id", { length: 64 }),
+  dosageRule: varchar("dosage_rule", { length: 150 }),
+  dosageInstruction: varchar("dosage_instruction", { length: 300 }),
+  dosageNote: varchar("dosage_note", { length: 500 }),
+  /** Highest discount (%) the POS may give on this medicine; null = no limit */
+  maxDiscountPercent: numeric("max_discount_percent", { precision: 5, scale: 2 }),
+  /** optional product photo (Cloudinary URL) */
+  imageUrl: varchar("image_url", { length: 500 }),
+  /** optional documents: [{ url, name, size, mimetype }] */
+  documents: jsonb("documents").default([]),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -155,6 +169,18 @@ export const pharmacyInvoices = pgTable("pharmacy_invoices", {
   whatsappSent: boolean("whatsapp_sent").default(false),
   smsSent: boolean("sms_sent").default(false),
   items: jsonb("items").notNull(),
+  // who sold it (chosen at the POS) and who was logged in when it was saved
+  sellerId: varchar("seller_id", { length: 64 }),
+  sellerName: varchar("seller_name", { length: 255 }),
+  sellerRole: varchar("seller_role", { length: 50 }),
+  createdById: varchar("created_by_id", { length: 64 }),
+  createdByName: varchar("created_by_name", { length: 255 }),
+  // customer & money: what was paid at the counter and what is still owed (বাকি)
+  pharmacyId: integer("pharmacy_id"),
+  customerId: varchar("customer_id", { length: 64 }),
+  paidAmount: numeric("paid_amount", { precision: 12, scale: 2 }),
+  dueAmount: numeric("due_amount", { precision: 12, scale: 2 }),
+  paymentMethod: varchar("payment_method", { length: 50 }),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -707,6 +733,9 @@ export const pharmacySupplierPurchases = pgTable("pharmacy_supplier_purchases", 
   dueAmount: numeric("due_amount", { precision: 12, scale: 2 }).notNull().default("0.00"),
   paymentMethod: varchar("payment_method", { length: 50 }).default("Cash"),
   notes: varchar("notes", { length: 500 }),
+  // who entered this purchase (stock-in / restock)
+  createdById: varchar("created_by_id", { length: 64 }),
+  createdByName: varchar("created_by_name", { length: 255 }),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -780,4 +809,51 @@ export const pharmacyRacks = pgTable("pharmacy_racks", {
   isActive: boolean("is_active").notNull().default(true),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// 34. Pharmacy Dosage Rules ("medicine khawar niyom") — Product Settings -> Dosage Rules Tab
+export const pharmacyDosageRules = pgTable("pharmacy_dosage_rules", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  pharmacyId: integer("pharmacy_id")
+    .notNull()
+    .references(() => pharmacies.id, { onDelete: "cascade" }),
+  name: varchar("name", { length: 150 }).notNull(), // e.g. "1+0+1"
+  instruction: varchar("instruction", { length: 300 }), // e.g. "After meal"
+  isActive: boolean("is_active").notNull().default(true),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// 35. Pharmacy expenses (rent, salary, bills …) — subtracted in Profit & Loss
+export const pharmacyExpenses = pgTable("pharmacy_expenses", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  pharmacyId: integer("pharmacy_id")
+    .notNull()
+    .references(() => pharmacies.id, { onDelete: "cascade" }),
+  expenseDate: varchar("expense_date", { length: 10 }).notNull(), // YYYY-MM-DD, the pharmacy's local date
+  category: varchar("category", { length: 80 }).notNull(),
+  title: varchar("title", { length: 200 }).notNull(),
+  amount: numeric("amount", { precision: 12, scale: 2 }).notNull(),
+  paymentMethod: varchar("payment_method", { length: 50 }).default("Cash"),
+  note: varchar("note", { length: 1000 }),
+  documents: jsonb("documents").default([]), // [{ url, name, size, mimetype }]
+  createdBy: varchar("created_by", { length: 150 }),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// 36. Customer due payments (settling বাকি). Each payment is split across the oldest unpaid invoices.
+export const pharmacyCustomerPayments = pgTable("pharmacy_customer_payments", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  pharmacyId: integer("pharmacy_id").notNull(),
+  customerId: varchar("customer_id", { length: 64 }).notNull(),
+  receiptNo: varchar("receipt_no", { length: 40 }).notNull(),
+  paymentDate: varchar("payment_date", { length: 10 }).notNull(), // YYYY-MM-DD, local date
+  amount: numeric("amount", { precision: 12, scale: 2 }).notNull(),
+  paymentMethod: varchar("payment_method", { length: 50 }).default("Cash"),
+  note: varchar("note", { length: 500 }),
+  allocations: jsonb("allocations").default([]), // [{ invoiceId, invoiceNo, amount }]
+  createdById: varchar("created_by_id", { length: 64 }),
+  createdByName: varchar("created_by_name", { length: 255 }),
+  createdAt: timestamp("created_at").defaultNow(),
 });

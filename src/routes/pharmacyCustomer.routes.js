@@ -5,6 +5,8 @@ import {
   createPharmacyCustomer,
   updatePharmacyCustomer,
   deletePharmacyCustomer,
+  getCustomerHistory,
+  settleCustomerDue,
 } from "../controllers/pharmacyCustomer.controller.js";
 import { verifyPharmacyAccess } from "../middleware/pharmacyAuth.js";
 
@@ -16,6 +18,9 @@ router.use(verifyPharmacyAccess);
 router.route("/")
   .get(getPharmacyCustomers)
   .post(createPharmacyCustomer);
+
+router.get("/:id/history", getCustomerHistory);
+router.post("/:id/payments", settleCustomerDue);
 
 router.route("/:id")
   .get(getPharmacyCustomerById)

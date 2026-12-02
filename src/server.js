@@ -9,6 +9,7 @@ import { db } from "./db/index.js";
 import { users } from "./db/schema.js";
 import { seedDatabase } from "./db/seed.js";
 import { ensureShareholderSchema } from "./db/ensureShareholderSchema.js";
+import { ensurePharmacySchema } from "./db/ensurePharmacySchema.js";
 
 const PORT = process.env.PORT || 5000;
 
@@ -33,5 +34,12 @@ app.listen(PORT, async () => {
     await ensureShareholderSchema();
   } catch (err) {
     console.warn("⚠️ Shareholder schema update failed:", err.message);
+  }
+
+  // Medicine SKU / barcode + dosage rule columns (safe: never deletes data)
+  try {
+    await ensurePharmacySchema();
+  } catch (err) {
+    console.warn("⚠️ Pharmacy schema update failed:", err.message);
   }
 });

@@ -3,6 +3,7 @@ import {
   categoryHandlers,
   genericHandlers,
   rackHandlers,
+  dosageRuleHandlers,
 } from "../controllers/pharmacyCatalog.controller.js";
 import { verifyPharmacyAccess } from "../middleware/pharmacyAuth.js";
 
@@ -18,3 +19,4 @@ const buildCatalogRouter = (handlers) => {
 export const categoryRoutes = buildCatalogRouter(categoryHandlers);
 export const genericRoutes = buildCatalogRouter(genericHandlers);
 export const rackRoutes = buildCatalogRouter(rackHandlers);
+export const dosageRuleRoutes = buildCatalogRouter(dosageRuleHandlers);

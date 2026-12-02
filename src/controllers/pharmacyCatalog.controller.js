@@ -3,6 +3,7 @@ import {
   pharmacyCategories,
   pharmacyGenerics,
   pharmacyRacks,
+  pharmacyDosageRules,
 } from "../db/schema.js";
 import { eq, and, ilike, or, desc, sql } from "drizzle-orm";
 import { generateId } from "../utils/generateId.js";
@@ -279,4 +280,27 @@ export const rackHandlers = makeCatalogHandlers({
   extraField: "zone",
   extraBodyKeys: ["zone", "description"],
   defaults: DEFAULT_RACKS,
+});
+
+// "Medicine khawar niyom" — how to take a medicine (used on the Add Medicine screen)
+export const DEFAULT_DOSAGE_RULES = [
+  { name: "1+0+1", instruction: "After meal (morning & night)" },
+  { name: "1+1+1", instruction: "After meal (3 times daily)" },
+  { name: "1+0+0", instruction: "Morning, after breakfast" },
+  { name: "0+0+1", instruction: "At night, before sleep" },
+  { name: "1+0+0 (empty stomach)", instruction: "Before breakfast, empty stomach" },
+  { name: "1+0+1 (before meal)", instruction: "30 minutes before meal" },
+  { name: "SOS", instruction: "Only when needed (fever / pain)" },
+  { name: "2 tsp × 3", instruction: "Syrup: 2 teaspoons, 3 times daily after meal" },
+  { name: "Apply 2× daily", instruction: "External use only — apply thinly twice daily" },
+  { name: "1 drop × 3", instruction: "Eye/ear drop: 1 drop, 3 times daily" },
+];
+
+export const dosageRuleHandlers = makeCatalogHandlers({
+  table: pharmacyDosageRules,
+  idPrefix: "dos",
+  label: "Dosage rule",
+  extraField: "instruction",
+  extraBodyKeys: ["instruction"],
+  defaults: DEFAULT_DOSAGE_RULES,
 });

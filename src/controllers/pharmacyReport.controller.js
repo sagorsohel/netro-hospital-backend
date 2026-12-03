@@ -260,7 +260,7 @@ export const getOverview = async (req, res, next) => {
     const toLocal = (date) => new Date(new Date(date).getTime() - tzOffset * 60000).toISOString();
     const todayKey = toLocal(new Date()).slice(0, 10);
 
-    const [invoices, resolver, purchaseTotals, expenseTotals, expenseByMonth, recentPurchases, counts] = await Promise.all([
+    const [invoices, resolver, purchaseTotals, expenseTotals, expenseByMonth, recentPurchases, counts, expenseByCategory] = await Promise.all([
       db
         .select({
           id: pharmacyInvoices.id,
@@ -270,6 +270,7 @@ export const getOverview = async (req, res, next) => {
           subtotal: pharmacyInvoices.subtotal,
           discountAmount: pharmacyInvoices.discountAmount,
           dueAmount: pharmacyInvoices.dueAmount,
+          paymentMethod: pharmacyInvoices.paymentMethod,
           status: pharmacyInvoices.status,
           items: pharmacyInvoices.items,
           sellerId: pharmacyInvoices.sellerId,
@@ -322,6 +323,12 @@ export const getOverview = async (req, res, next) => {
           .where(and(eq(pharmacyUsers.pharmacyId, pharmacyId), eq(pharmacyUsers.isActive, true))),
         db.select({ n: sql`count(*)`.mapWith(Number) }).from(pharmacyCustomers).where(eq(pharmacyCustomers.pharmacyId, pharmacyId)),
       ]),
+      db
+        .select({ category: pharmacyExpenses.category, total: sql`coalesce(sum(${pharmacyExpenses.amount}), 0)`.mapWith(Number) })
+        .from(pharmacyExpenses)
+        .where(eq(pharmacyExpenses.pharmacyId, pharmacyId))
+        .groupBy(pharmacyExpenses.category)
+        .orderBy(desc(sql`sum(${pharmacyExpenses.amount})`)),
     ]);
 
     const meds = resolver.medicines;
@@ -341,6 +348,9 @@ export const getOverview = async (req, res, next) => {
     const sellers = new Map();
     const products = new Map();
     const months = new Map();
+    const days = new Map(); // last 30 days
+    const payMethods = new Map();
+    const missingCost = new Map(); // medicines sold with no buying price anywhere
 
     for (const inv of invoices) {
       const items = Array.isArray(inv.items) ? inv.items : [];
@@ -352,7 +362,13 @@ export const getOverview = async (req, res, next) => {
         const pieces = piecesOf(it);
         const lc = costOfLine(it, resolver);
         const c = lc.cost;
-        if (lc.unknown) unknownCostLines += 1;
+        if (lc.unknown) {
+          unknownCostLines += 1;
+          const mk = it.medicineId || it.name;
+          const mc = missingCost.get(mk) || { medicineId: it.medicineId || null, name: it.name || medById.get(it.medicineId)?.name || "Unknown", lines: 0 };
+          mc.lines += 1;
+          missingCost.set(mk, mc);
+        }
         invCost += c;
         piecesSold += pieces;
         const key = it.medicineId || it.name || "unknown";
@@ -386,6 +402,19 @@ export const getOverview = async (req, res, next) => {
       sel.revenue += rev;
       sel.cost += invCost;
       sellers.set(sk, sel);
+
+      const dk = local.slice(0, 10);
+      const d = days.get(dk) || { date: dk, revenue: 0, cost: 0, invoices: 0 };
+      d.revenue += rev;
+      d.cost += invCost;
+      d.invoices += 1;
+      days.set(dk, d);
+
+      const pm = inv.paymentMethod || "Not recorded";
+      const pmRow = payMethods.get(pm) || { method: pm, invoices: 0, total: 0 };
+      pmRow.invoices += 1;
+      pmRow.total += rev;
+      payMethods.set(pm, pmRow);
     }
     for (const e of expenseByMonth) {
       const m = months.get(e.month) || { month: e.month, revenue: 0, cost: 0, expenses: 0, invoices: 0 };
@@ -422,8 +451,14 @@ export const getOverview = async (req, res, next) => {
     let expiringSoon = 0;
     let expired = 0;
     let outOfStock = 0;
+    const stockCats = new Map();
     for (const m of meds) {
       const pcs = money(m.totalPieces);
+      const cat = m.category || "Other";
+      const sc = stockCats.get(cat) || { category: cat, medicines: 0, value: 0 };
+      sc.medicines += 1;
+      sc.value += pcs * resolver.costOf(m.id);
+      stockCats.set(cat, sc);
       stockPieces += pcs;
       stockCost += pcs * resolver.costOf(m.id);
       stockSell += pcs * money(m.unitSellingPrice);
@@ -480,6 +515,20 @@ export const getOverview = async (req, res, next) => {
         },
         counts: { suppliers: counts[0][0]?.n || 0, staff: counts[1][0]?.n || 0, customers: counts[2][0]?.n || 0 },
         trend,
+        daily: (() => {
+          const out = [];
+          const base = new Date(`${todayKey}T00:00:00Z`);
+          for (let i = 29; i >= 0; i--) {
+            const k = new Date(base.getTime() - i * 86400000).toISOString().slice(0, 10);
+            const d = days.get(k) || { revenue: 0, cost: 0, invoices: 0 };
+            out.push({ date: k, invoices: d.invoices, revenue: r2(d.revenue), grossProfit: r2(d.revenue - d.cost) });
+          }
+          return out;
+        })(),
+        paymentMethods: [...payMethods.values()].map((x) => ({ ...x, total: r2(x.total) })).sort((a, b) => b.total - a.total),
+        expenseByCategory: expenseByCategory.map((x) => ({ category: x.category, total: r2(x.total) })),
+        stockByCategory: [...stockCats.values()].map((x) => ({ ...x, value: r2(x.value) })).sort((a, b) => b.value - a.value),
+        missingCostMedicines: [...missingCost.values()].sort((a, b) => b.lines - a.lines).slice(0, 10),
         sellers: sellerRows(sellers),
         topMedicines: [...products.values()]
           .map((x) => ({ ...x, revenue: r2(x.revenue), cost: r2(x.cost), profit: r2(x.revenue - x.cost) }))

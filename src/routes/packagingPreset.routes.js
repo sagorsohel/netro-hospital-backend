@@ -6,6 +6,7 @@ import {
   deletePackagingPreset,
 } from "../controllers/packagingPreset.controller.js";
 import { verifyPharmacyAccess } from "../middleware/pharmacyAuth.js";
+import { requirePermission } from "../utils/permissions.js";
 
 const router = Router({ mergeParams: true });
 
@@ -14,10 +15,10 @@ router.use(verifyPharmacyAccess);
 
 router.route("/")
   .get(getPackagingPresets)
-  .post(createPackagingPreset);
+  .post(requirePermission("product_settings", "stock_in"), createPackagingPreset);
 
 router.route("/:id")
-  .put(updatePackagingPreset)
-  .delete(deletePackagingPreset);
+  .put(requirePermission("product_settings", "stock_in"), updatePackagingPreset)
+  .delete(requirePermission("product_settings", "stock_in"), deletePackagingPreset);
 
 export default router;

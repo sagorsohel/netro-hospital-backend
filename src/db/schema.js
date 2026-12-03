@@ -634,6 +634,8 @@ export const pharmacyUsers = pgTable(
     email: varchar("email", { length: 255 }),
     password: varchar("password", { length: 255 }).notNull(),
     role: varchar("role", { length: 50 }).notNull().default("staff"),
+    /** pages this staff member may open, e.g. ["pos","invoices"]; null = all (owner/manager always all) */
+    permissions: jsonb("permissions"),
     isActive: boolean("is_active").notNull().default(true),
     lastLoginAt: timestamp("last_login_at"),
     createdAt: timestamp("created_at").defaultNow(),

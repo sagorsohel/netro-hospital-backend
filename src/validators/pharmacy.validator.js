@@ -19,6 +19,9 @@ const pharmacyIdField = z.coerce
   .int("Pharmacy ID must be a whole number.")
   .positive("Pharmacy ID must be a positive number.");
 
+// pages a staff member may open (see utils/permissions.js); null = all pages
+const permissionsField = z.array(z.string().max(40), { error: "Permissions must be a list." }).max(30).nullable().optional();
+
 // ---------- Params ----------
 
 export const pharmacyIdParamSchema = z.object({
@@ -101,6 +104,7 @@ export const createPharmacyUserSchema = z.object({
   email: optionalEmail(),
   password: password(),
   role: roleEnum.default("staff"),
+  permissions: permissionsField,
 });
 
 export const updatePharmacyUserSchema = nonEmptyUpdate(
@@ -109,6 +113,7 @@ export const updatePharmacyUserSchema = nonEmptyUpdate(
     phone: requiredString("Phone number", 50).optional(),
     email: optionalEmail(),
     role: roleEnum.optional(),
+    permissions: permissionsField,
     isActive: optionalBoolean(),
   })
 );

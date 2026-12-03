@@ -9,6 +9,7 @@ import {
   settleCustomerDue,
 } from "../controllers/pharmacyCustomer.controller.js";
 import { verifyPharmacyAccess } from "../middleware/pharmacyAuth.js";
+import { requirePermission } from "../utils/permissions.js";
 
 const router = Router();
 
@@ -20,12 +21,12 @@ router.route("/")
   .post(createPharmacyCustomer);
 
 router.get("/:id/history", getCustomerHistory);
-router.post("/:id/payments", settleCustomerDue);
+router.post("/:id/payments", requirePermission("customers"), settleCustomerDue);
 
 router.route("/:id")
   .get(getPharmacyCustomerById)
-  .put(updatePharmacyCustomer)
-  .delete(deletePharmacyCustomer);
+  .put(requirePermission("customers"), updatePharmacyCustomer)
+  .delete(requirePermission("customers"), deletePharmacyCustomer);
 
 export default router;
 

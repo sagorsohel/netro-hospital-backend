@@ -10,6 +10,7 @@ import {
   createPharmacySupplierPurchase,
 } from "../controllers/pharmacySupplier.controller.js";
 import { verifyPharmacyAccess } from "../middleware/pharmacyAuth.js";
+import { requirePermission } from "../utils/permissions.js";
 
 const router = Router({ mergeParams: true });
 
@@ -18,20 +19,20 @@ router.use(verifyPharmacyAccess);
 
 router.route("/")
   .get(getPharmacySuppliers)
-  .post(createPharmacySupplier);
+  .post(requirePermission("suppliers", "stock_in"), createPharmacySupplier);
 
 router.route("/:id/history")
   .get(getPharmacySupplierHistory);
 
 router.route("/:id/payments")
-  .post(recordPharmacySupplierPayment);
+  .post(requirePermission("suppliers"), recordPharmacySupplierPayment);
 
 router.route("/:id/purchases")
-  .post(createPharmacySupplierPurchase);
+  .post(requirePermission("suppliers", "stock_in", "inventory"), createPharmacySupplierPurchase);
 
 router.route("/:id")
   .get(getPharmacySupplierById)
-  .put(updatePharmacySupplier)
-  .delete(deletePharmacySupplier);
+  .put(requirePermission("suppliers"), updatePharmacySupplier)
+  .delete(requirePermission("suppliers"), deletePharmacySupplier);
 
 export default router;

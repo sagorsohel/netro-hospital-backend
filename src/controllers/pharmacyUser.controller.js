@@ -6,6 +6,7 @@ import { generateId } from "../utils/generateId.js";
 import { ApiError } from "../utils/ApiError.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
+import { sanitizePermissions } from "../utils/permissions.js";
 
 // Never select the password hash into API responses
 export const publicPharmacyUserColumns = {
@@ -15,6 +16,7 @@ export const publicPharmacyUserColumns = {
   phone: pharmacyUsers.phone,
   email: pharmacyUsers.email,
   role: pharmacyUsers.role,
+  permissions: pharmacyUsers.permissions,
   isActive: pharmacyUsers.isActive,
   lastLoginAt: pharmacyUsers.lastLoginAt,
   createdAt: pharmacyUsers.createdAt,
@@ -146,7 +148,7 @@ export const getPharmacyUserById = async (req, res, next) => {
 export const createPharmacyUser = async (req, res, next) => {
   try {
     const { pharmacyId } = req.params;
-    const { name, phone, email, password, role } = req.body;
+    const { name, phone, email, password, role, permissions } = req.body;
 
     await ensurePharmacyExists(pharmacyId);
     assertCanManageRole(req.actor, role, "create");
@@ -163,6 +165,8 @@ export const createPharmacyUser = async (req, res, next) => {
         email: email || null,
         password: hashedPassword,
         role,
+        // owner/manager always have every page; others get the pages that were ticked
+        permissions: role === "owner" || role === "manager" ? null : sanitizePermissions(permissions),
         isActive: true,
       })
       .returning(publicPharmacyUserColumns);
@@ -188,10 +192,14 @@ export const updatePharmacyUser = async (req, res, next) => {
     const target = await findPharmacyUser(pharmacyId, userId);
     const updates = Object.fromEntries(Object.entries(req.body).filter(([, value]) => value !== undefined));
 
+    if (updates.permissions !== undefined) updates.permissions = sanitizePermissions(updates.permissions);
+    const nextRole = updates.role ?? target.role;
+    if (nextRole === "owner" || nextRole === "manager") updates.permissions = null;
+
     if (isSelf(req.actor, userId)) {
-      // Users can edit their own profile fields here, but not their own role or status
-      if (updates.role !== undefined || updates.isActive !== undefined) {
-        throw ApiError.forbidden("You cannot change your own role or active status.");
+      // Users can edit their own profile fields here, but not their own role, status or permissions
+      if (updates.role !== undefined || updates.isActive !== undefined || req.body.permissions !== undefined) {
+        throw ApiError.forbidden("You cannot change your own role, permissions or active status.");
       }
     } else {
       assertCanManageRole(req.actor, target.role, "update");

@@ -9,17 +9,18 @@ import {
   getMedicineBySku,
   restockMedicine,
 } from "../controllers/medicine.controller.js";
+import { requirePermission } from "../utils/permissions.js";
 
 const router = Router();
 
 router.get("/", getMedicines);
-router.post("/", createMedicine);
+router.post("/", requirePermission("stock_in"), createMedicine);
 router.get("/sku/next", getNextSku); // before /:id
 router.get("/sku/:sku", getMedicineBySku);
 router.get("/:id", getMedicineById);
-router.put("/:id", updateMedicine);
-router.post("/:id/restock", restockMedicine);
-router.delete("/:id", deleteMedicine);
+router.put("/:id", requirePermission("inventory", "stock_in"), updateMedicine);
+router.post("/:id/restock", requirePermission("inventory", "stock_in"), restockMedicine);
+router.delete("/:id", requirePermission("inventory"), deleteMedicine);
 
 export default router;
 

@@ -37,6 +37,7 @@ import pharmacyUploadRoutes from "./pharmacyUpload.routes.js";
 import pharmacyReportRoutes from "./pharmacyReport.routes.js";
 import pharmacyExpenseRoutes from "./pharmacyExpense.routes.js";
 import pharmacySellerRoutes from "./pharmacySeller.routes.js";
+import pharmacyResetRoutes from "./pharmacyReset.routes.js";
 
 // API v1 — mounted at /api/v1 in app.js
 const router = Router();
@@ -84,6 +85,7 @@ router.use("/pharmacy-uploads", pharmacyUploadRoutes);
 router.use("/pharmacy-reports", pharmacyReportRoutes);
 router.use("/pharmacy-expenses", pharmacyExpenseRoutes);
 router.use("/pharmacy-sellers", pharmacySellerRoutes);
+router.use("/pharmacy-data-reset", pharmacyResetRoutes);
 router.use("/pharmacies", pharmacyRoutes);
 router.use("/medicines", medicineRoutes);
 router.use("/pharmacy-invoices", pharmacyInvoiceRoutes);

@@ -5,6 +5,7 @@ import { pharmacies, pharmacyUsers } from "../db/schema.js";
 import { and, eq } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
 import { JWT_SECRET, JWT_EXPIRES_IN, PHARMACY_TOKEN_SCOPE } from "../middleware/pharmacyAuth.js";
+import { effectivePermissions } from "../utils/permissions.js";
 
 const INVALID_CREDENTIALS = "Invalid pharmacy ID, phone number or password.";
 
@@ -54,6 +55,7 @@ export const pharmacyLogin = async (req, res, next) => {
         phone: user.phone,
         email: user.email,
         role: user.role,
+        permissions: effectivePermissions(user.role, user.permissions),
       },
       pharmacy: {
         id: pharmacy.id,
@@ -87,7 +89,7 @@ export const getPharmacyMe = async (req, res, next) => {
       .where(eq(pharmacies.id, req.actor.pharmacyId));
 
     const { type, pharmacyName, ...user } = req.actor;
-    res.json({ success: true, data: { user, pharmacy } });
+    res.json({ success: true, data: { user: { ...user, permissions: effectivePermissions(user.role, user.permissions) }, pharmacy } });
   } catch (error) {
     next(error);
   }

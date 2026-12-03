@@ -38,6 +38,7 @@ const loadPharmacyActor = async (decoded) => {
       phone: pharmacyUsers.phone,
       email: pharmacyUsers.email,
       role: pharmacyUsers.role,
+      permissions: pharmacyUsers.permissions,
       isActive: pharmacyUsers.isActive,
       pharmacyName: pharmacies.name,
       pharmacyActive: pharmacies.isActive,

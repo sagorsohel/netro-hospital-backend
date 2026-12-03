@@ -38,6 +38,11 @@ export async function ensurePharmacySchema() {
     console.warn("⚠️ medicines table not found — skipped SKU columns.");
   }
 
+  if (await tableExists("pharmacy_users")) {
+    // per-staff page permissions (null = full access, as before)
+    await db.execute(sql`ALTER TABLE pharmacy_users ADD COLUMN IF NOT EXISTS permissions JSONB;`);
+  }
+
   if (await tableExists("pharmacies")) {
     await db.execute(sql`
       CREATE TABLE IF NOT EXISTS pharmacy_dosage_rules (

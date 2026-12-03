@@ -85,7 +85,10 @@ const extractOptionalPharmacyId = (req) => {
 export const getMedicines = async (req, res, next) => {
   try {
     const { page, limit, offset } = getPagination(req.query, 12);
-    const { search, category, lowStock } = req.query;
+    const { search, category, lowStock, expiry, sort } = req.query;
+    const todayYmd = new Date().toISOString().slice(0, 10);
+    const soonYmd = new Date(Date.now() + 90 * 86400000).toISOString().slice(0, 10);
+    const expYmd = sql`substring(${medicines.expiryDate}, 1, 10)`;
 
     const conditions = [];
 
@@ -111,22 +114,42 @@ export const getMedicines = async (req, res, next) => {
       conditions.push(lte(medicines.totalPieces, medicines.minThresholdPieces));
     }
 
-    const where = combineConditions(conditions);
+    // counts for the expiry tabs ignore the expiry tab itself
+    const baseWhere = combineConditions([...conditions]);
 
-    const [list, [{ total }]] = await Promise.all([
+    // expiry tabs: expired (date passed), soon (within 90 days), ok
+    if (expiry === "expired") conditions.push(sql`${expYmd} < ${todayYmd}`);
+    else if (expiry === "soon") conditions.push(sql`${expYmd} >= ${todayYmd} AND ${expYmd} <= ${soonYmd}`);
+    else if (expiry === "alert") conditions.push(sql`${expYmd} <= ${soonYmd}`);
+    else if (expiry === "ok") conditions.push(sql`${expYmd} > ${soonYmd}`);
+
+    const where = combineConditions(conditions);
+    // expiry tabs and sort=expiry show the soonest expiry first
+    const order = expiry === "expired" || expiry === "soon" || expiry === "alert" || sort === "expiry" ? [sql`${expYmd} ASC`] : [desc(medicines.createdAt)];
+
+    const [list, [{ total }], [counts]] = await Promise.all([
       db
         .select()
         .from(medicines)
         .where(where)
-        .orderBy(desc(medicines.createdAt))
+        .orderBy(...order)
         .limit(limit)
         .offset(offset),
       db.select({ total: sql`count(*)`.mapWith(Number) }).from(medicines).where(where),
+      db
+        .select({
+          all: sql`count(*)`.mapWith(Number),
+          expired: sql`count(*) FILTER (WHERE ${expYmd} < ${todayYmd})`.mapWith(Number),
+          soon: sql`count(*) FILTER (WHERE ${expYmd} >= ${todayYmd} AND ${expYmd} <= ${soonYmd})`.mapWith(Number),
+        })
+        .from(medicines)
+        .where(baseWhere),
     ]);
 
     res.json({
       success: true,
       data: list,
+      expiryCounts: { all: counts?.all || 0, expired: counts?.expired || 0, soon: counts?.soon || 0 },
       pagination: buildPaginationMeta(total, page, limit),
     });
   } catch (error) {
@@ -217,6 +240,7 @@ export const createMedicine = async (req, res, next) => {
 
     if (!name || !String(name).trim()) throw ApiError.badRequest("Medicine name is required.");
     if (!generic || !String(generic).trim()) throw ApiError.badRequest("Generic name is required.");
+    if (!expiryDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(expiryDate))) throw ApiError.badRequest("Expiry date is required (YYYY-MM-DD).");
     if (unitSellingPrice === undefined || unitSellingPrice === "" || Number(unitSellingPrice) < 0) {
       throw ApiError.badRequest("A valid selling price per unit is required.");
     }
@@ -290,7 +314,7 @@ export const createMedicine = async (req, res, next) => {
         unitSellingPrice: String(unitSellingPrice),
         stripSellingPrice: String(stripSellingPrice || Number(unitSellingPrice) * finalQuantityPerStrip),
         batchNo: batchNo || `BATCH-${Date.now().toString().slice(-4)}`,
-        expiryDate: expiryDate || "2027-12-31",
+        expiryDate: String(expiryDate),
         minThresholdPieces: Number(minThresholdPieces),
         supplierId: matchedSupplier?.id || supplierId || null,
         supplier: matchedSupplier?.companyName || supplier || "Direct Supply",
@@ -404,6 +428,11 @@ export const updateMedicine = async (req, res, next) => {
       if (updates.totalPieces === undefined) {
         updates.totalPieces = cQty > 0 ? cQty * pPerC * pcPerP : pPerC * pcPerP;
       }
+    }
+
+    if (updates.expiryDate !== undefined) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(updates.expiryDate || ""))) throw ApiError.badRequest("Expiry date is required (YYYY-MM-DD).");
+      updates.expiryDate = String(updates.expiryDate);
     }
 
     // SKU can be changed (e.g. to the manufacturer's barcode) but must stay valid & unique

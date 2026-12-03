@@ -6,13 +6,15 @@ import {
   dosageRuleHandlers,
 } from "../controllers/pharmacyCatalog.controller.js";
 import { verifyPharmacyAccess } from "../middleware/pharmacyAuth.js";
+import { requirePermission } from "../utils/permissions.js";
 
 const buildCatalogRouter = (handlers) => {
   const router = Router({ mergeParams: true });
   router.use(verifyPharmacyAccess);
   router.post("/seed-defaults", handlers.seedDefaults);
-  router.route("/").get(handlers.list).post(handlers.create);
-  router.route("/:id").put(handlers.update).delete(handlers.remove);
+  const canEdit = requirePermission("product_settings", "stock_in");
+  router.route("/").get(handlers.list).post(canEdit, handlers.create);
+  router.route("/:id").put(canEdit, handlers.update).delete(canEdit, handlers.remove);
   return router;
 };
 

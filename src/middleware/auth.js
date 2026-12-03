@@ -10,7 +10,7 @@ const SHAREHOLDER_ALLOWED = [
   { methods: ["GET"], pattern: /^\/api(\/v1)?\/expenses(\/.*)?$/ },
   { methods: ["GET"], pattern: /^\/api(\/v1)?\/equipment(\/.*)?$/ },
   { methods: ["GET"], pattern: /^\/api(\/v1)?\/auth\/me$/ },
-  { methods: ["GET"], pattern: /^\/api(\/v1)?\/shareholders\/me$/ },
+  { methods: ["GET"], pattern: /^\/api(\/v1)?\/shareholders\/me(\/hospital)?$/ },
   { methods: ["POST", "PUT"], pattern: /^\/api(\/v1)?\/auth\/change-password$/ },
 ];
 

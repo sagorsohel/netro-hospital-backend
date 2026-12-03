@@ -10,6 +10,11 @@ import {
   admissions,
   expenses,
   users,
+  doctors,
+  departments,
+  staff,
+  rooms,
+  equipment,
 } from "../db/schema.js";
 import { eq, ne, and, or, ilike, desc, asc, sql, inArray, isNull, notInArray } from "drizzle-orm";
 import { generateId } from "../utils/generateId.js";
@@ -809,6 +814,103 @@ export const getMyShareholderProfile = async (req, res, next) => {
         purchases: purchases.map(({ notes: _n, createdBy: _c, ...p }) => p),
         purchaseSummary: purchaseSummary(purchases),
         payouts: payouts.map(({ notes: _n, ...p }) => p),
+      },
+    });
+  } catch (error) {
+    next(translateDbError(error));
+  }
+};
+
+/**
+ * Hospital figures for the shareholder app (counts only — no personal data of doctors or staff)
+ * @route GET /api/v1/shareholders/me/hospital
+ * @access Shareholder (also admin/accountant)
+ */
+export const getMyHospitalOverview = async (req, res, next) => {
+  try {
+    const n = (v) => Number(v) || 0;
+    const [[doc], [dep], [stf], [bed], deptList, eqByDept, eqByStatus, eqByCategory, expCats] = await Promise.all([
+      db
+        .select({
+          total: sql`count(*)`,
+          active: sql`count(*) FILTER (WHERE coalesce(${doctors.status}, 'Active') = 'Active')`,
+        })
+        .from(doctors),
+      db
+        .select({
+          total: sql`count(*)`,
+          active: sql`count(*) FILTER (WHERE coalesce(${departments.status}, 'Active') = 'Active')`,
+        })
+        .from(departments),
+      db
+        .select({
+          total: sql`count(*)`,
+          active: sql`count(*) FILTER (WHERE coalesce(${staff.status}, 'Active') = 'Active')`,
+        })
+        .from(staff),
+      db
+        .select({
+          rooms: sql`count(*)`,
+          beds: sql`COALESCE(SUM(${rooms.bedCount}), 0)`,
+          occupied: sql`COALESCE(SUM(${rooms.occupiedBeds}), 0)`,
+        })
+        .from(rooms),
+      db
+        .select({ name: departments.name, floor: departments.floor, status: departments.status })
+        .from(departments)
+        .orderBy(asc(departments.name)),
+      db
+        .select({
+          department: equipment.department,
+          items: sql`COALESCE(SUM(coalesce(${equipment.quantity}, 1)), 0)`,
+          value: sql`COALESCE(SUM(coalesce(${equipment.price}, 0) * coalesce(${equipment.quantity}, 1)), 0)`,
+        })
+        .from(equipment)
+        .groupBy(equipment.department)
+        .orderBy(desc(sql`SUM(coalesce(${equipment.price}, 0) * coalesce(${equipment.quantity}, 1))`)),
+      db
+        .select({ status: equipment.status, items: sql`COALESCE(SUM(coalesce(${equipment.quantity}, 1)), 0)` })
+        .from(equipment)
+        .groupBy(equipment.status),
+      db
+        .select({
+          category: equipment.category,
+          items: sql`COALESCE(SUM(coalesce(${equipment.quantity}, 1)), 0)`,
+          value: sql`COALESCE(SUM(coalesce(${equipment.price}, 0) * coalesce(${equipment.quantity}, 1)), 0)`,
+        })
+        .from(equipment)
+        .groupBy(equipment.category)
+        .orderBy(asc(equipment.category)),
+      db.selectDistinct({ category: expenses.category }).from(expenses).orderBy(asc(expenses.category)),
+    ]);
+
+    // doctors per department
+    const docPerDept = await db
+      .select({ department: doctors.department, count: sql`count(*)` })
+      .from(doctors)
+      .groupBy(doctors.department);
+    const docMap = new Map(docPerDept.map((d) => [d.department, n(d.count)]));
+
+    const byDepartment = eqByDept.map((d) => ({ department: d.department || "Other", items: n(d.items), value: n(d.value) }));
+    res.json({
+      success: true,
+      data: {
+        doctors: { total: n(doc?.total), active: n(doc?.active) },
+        departments: {
+          total: n(dep?.total),
+          active: n(dep?.active),
+          list: deptList.map((d) => ({ name: d.name, floor: d.floor, status: d.status, doctors: docMap.get(d.name) || 0 })),
+        },
+        staff: { total: n(stf?.total), active: n(stf?.active) },
+        beds: { rooms: n(bed?.rooms), total: n(bed?.beds), occupied: n(bed?.occupied) },
+        equipment: {
+          items: byDepartment.reduce((s, d) => s + d.items, 0),
+          totalValue: byDepartment.reduce((s, d) => s + d.value, 0),
+          byDepartment,
+          byStatus: eqByStatus.map((s) => ({ status: s.status || "Functional", items: n(s.items) })),
+          byCategory: eqByCategory.map((c) => ({ category: c.category, items: n(c.items), value: n(c.value) })),
+        },
+        expenseCategories: expCats.map((c) => c.category).filter(Boolean),
       },
     });
   } catch (error) {

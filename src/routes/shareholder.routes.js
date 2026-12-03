@@ -12,6 +12,7 @@ import {
   updateShareholderAccount,
   resetShareholderPassword,
   getMyShareholderProfile,
+  getMyHospitalOverview,
 } from "../controllers/shareholder.controller.js";
 import { verifyToken, requireRoles } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
@@ -32,6 +33,7 @@ const staffRead = [verifyToken, requireRoles("admin", "super_admin", "accountant
 
 // Shareholder's own read-only record (identity from the token) — before /:id
 router.get("/me", verifyToken, requireRoles("shareholder"), getMyShareholderProfile);
+router.get("/me/hospital", verifyToken, requireRoles("shareholder", "admin", "super_admin", "accountant"), getMyHospitalOverview);
 
 router.get("/", ...staffRead, validate({ query: shareholderListQuerySchema }), getShareholders);
 router.get("/:id", ...staffRead, getShareholderById);

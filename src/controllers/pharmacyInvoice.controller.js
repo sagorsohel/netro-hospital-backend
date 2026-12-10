@@ -9,6 +9,7 @@ import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
 import { ApiError } from "../utils/ApiError.js";
+import { normalizePhone, samePhone } from "../utils/phone.js";
 
 /**
  * @desc Get pharmacy POS invoices with search & pagination
@@ -167,6 +168,8 @@ export const createPharmacyInvoice = async (req, res, next) => {
       customerId,
       paidAmount,
       paymentMethod,
+      discountNote,
+      cashReceived,
     } = req.body;
 
     await checkDiscountLimits(items, discountAmount);
@@ -201,7 +204,7 @@ export const createPharmacyInvoice = async (req, res, next) => {
         .select()
         .from(pharmacyCustomers)
         .where(and(eq(pharmacyCustomers.id, String(customerId)), eq(pharmacyCustomers.pharmacyId, pharmacyId)));
-      if (!customer) throw ApiError.badRequest("The selected customer was not found in this pharmacy.");
+      if (!customer) throw ApiError.badRequest("The selected patient was not found in this pharmacy.");
     }
     if (!customer && memberId) {
       [customer] = await db
@@ -209,17 +212,27 @@ export const createPharmacyInvoice = async (req, res, next) => {
         .from(pharmacyCustomers)
         .where(and(eq(pharmacyCustomers.customerCode, String(memberId)), eq(pharmacyCustomers.pharmacyId, pharmacyId)));
     }
-    const cleanPhone = String(phone || "").trim();
+    const cleanPhone = normalizePhone(phone);
     if (!customer && cleanPhone && cleanPhone !== "01700000000") {
       [customer] = await db
         .select()
         .from(pharmacyCustomers)
-        .where(and(eq(pharmacyCustomers.phone, cleanPhone), eq(pharmacyCustomers.pharmacyId, pharmacyId)));
+        .where(and(samePhone(pharmacyCustomers.phone, cleanPhone), eq(pharmacyCustomers.pharmacyId, pharmacyId)))
+        .limit(1);
     }
     if (due > 0 && !customer) {
-      throw ApiError.badRequest("To keep a due (বাকি), choose the customer or add their name and phone first.");
+      throw ApiError.badRequest("To keep a due (বাকি), choose the patient or add their name and phone first.");
     }
     const status = due <= 0 ? "Paid" : paid > 0 ? "Partial" : "Due";
+
+    // cash the patient handed over and the change given back (optional)
+    const hasCash = cashReceived !== undefined && cashReceived !== null && cashReceived !== "";
+    const cashGiven = hasCash ? Math.max(0, money(cashReceived)) : null;
+    if (cashGiven !== null && cashGiven + 0.009 < paid) {
+      throw ApiError.badRequest(`Cash received (৳${cashGiven.toFixed(2)}) is less than the amount paid (৳${paid.toFixed(2)}).`);
+    }
+    const changeBack = cashGiven === null ? null : Math.round((cashGiven - paid) * 100) / 100;
+    const note = String(discountNote || "").trim().slice(0, 300) || null;
 
     const invoiceNo = `PHARM-${Date.now().toString().slice(-6)}`;
 
@@ -230,8 +243,8 @@ export const createPharmacyInvoice = async (req, res, next) => {
         .values({
           id: generateId("inv"),
           invoiceNo,
-          customerName: customerName || "Walk-in Customer",
-          phone: phone || "01700000000",
+          customerName: customer?.name || customerName || "Walk-in Patient",
+          phone: customer?.phone || cleanPhone || "01700000000",
           memberId: memberId || null,
           isMember: Boolean(isMember),
           hasPrescription: Boolean(hasPrescription),
@@ -245,6 +258,9 @@ export const createPharmacyInvoice = async (req, res, next) => {
           paidAmount: paid.toFixed(2),
           dueAmount: due.toFixed(2),
           paymentMethod: paymentMethod ? String(paymentMethod).slice(0, 50) : null,
+          discountNote: money(discountAmount) > 0 ? note : null,
+          cashReceived: cashGiven === null ? null : cashGiven.toFixed(2),
+          changeAmount: changeBack === null ? null : changeBack.toFixed(2),
           whatsappSent: Boolean(whatsappSent),
           smsSent: Boolean(smsSent),
           items: itemsWithCost,

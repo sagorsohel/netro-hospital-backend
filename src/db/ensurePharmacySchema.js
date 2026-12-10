@@ -104,7 +104,10 @@ export async function ensurePharmacySchema() {
         ADD COLUMN IF NOT EXISTS customer_id VARCHAR(64),
         ADD COLUMN IF NOT EXISTS paid_amount NUMERIC(12, 2),
         ADD COLUMN IF NOT EXISTS due_amount NUMERIC(12, 2),
-        ADD COLUMN IF NOT EXISTS payment_method VARCHAR(50);
+        ADD COLUMN IF NOT EXISTS payment_method VARCHAR(50),
+        ADD COLUMN IF NOT EXISTS discount_note VARCHAR(300),
+        ADD COLUMN IF NOT EXISTS cash_received NUMERIC(12, 2),
+        ADD COLUMN IF NOT EXISTS change_amount NUMERIC(12, 2);
     `);
     await db.execute(sql`CREATE INDEX IF NOT EXISTS pharmacy_invoices_customer_idx ON pharmacy_invoices (customer_id);`);
     // older fully-paid sales: paid = total, due = 0 (only fills empty values)

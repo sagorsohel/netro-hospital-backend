@@ -181,6 +181,10 @@ export const pharmacyInvoices = pgTable("pharmacy_invoices", {
   paidAmount: numeric("paid_amount", { precision: 12, scale: 2 }),
   dueAmount: numeric("due_amount", { precision: 12, scale: 2 }),
   paymentMethod: varchar("payment_method", { length: 50 }),
+  // why a discount was given, and the cash the patient handed over / got back
+  discountNote: varchar("discount_note", { length: 300 }),
+  cashReceived: numeric("cash_received", { precision: 12, scale: 2 }),
+  changeAmount: numeric("change_amount", { precision: 12, scale: 2 }),
   createdAt: timestamp("created_at").defaultNow(),
 });
 

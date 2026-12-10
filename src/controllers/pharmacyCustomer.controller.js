@@ -5,6 +5,7 @@ import { actorStamp } from "../utils/actor.js";
 import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
+import { normalizePhone, samePhone } from "../utils/phone.js";
 import { ApiError } from "../utils/ApiError.js";
 
 /**
@@ -32,11 +33,15 @@ export const getPharmacyCustomers = async (req, res, next) => {
 
     if (search && search.trim()) {
       const term = `%${search.trim()}%`;
+      // "+880 1712-34" finds 01712345678 too: compare the digits only
+      let digits = search.replace(/\D/g, "");
+      if (digits.startsWith("880")) digits = digits.slice(2);
       conditions.push(
         or(
           ilike(pharmacyCustomers.name, term),
           ilike(pharmacyCustomers.phone, term),
-          ilike(pharmacyCustomers.customerCode, term)
+          ilike(pharmacyCustomers.customerCode, term),
+          ...(digits.length >= 3 ? [sql`regexp_replace(${pharmacyCustomers.phone}, '[^0-9]', '', 'g') LIKE ${`%${digits}%`}`] : [])
         )
       );
     }
@@ -186,24 +191,21 @@ export const createPharmacyCustomer = async (req, res, next) => {
       throw ApiError.badRequest("Customer phone number is required.");
     }
 
-    const cleanPhone = phone.trim();
+    const cleanPhone = normalizePhone(phone);
 
-    // Check if customer already exists in THIS pharmacy
+    // One phone number = one patient in THIS pharmacy (ignores spaces, dashes, +880)
     const [existing] = await db
       .select()
       .from(pharmacyCustomers)
-      .where(
-        and(
-          eq(pharmacyCustomers.pharmacyId, pharmacyId),
-          eq(pharmacyCustomers.phone, cleanPhone)
-        )
-      );
+      .where(and(eq(pharmacyCustomers.pharmacyId, pharmacyId), samePhone(pharmacyCustomers.phone, cleanPhone)))
+      .limit(1);
 
     if (existing) {
-      // Return existing customer info with 200 OK
+      // Same number already saved: give back that patient instead of making a second one
       return res.status(200).json({
         success: true,
-        message: "Customer already registered in this pharmacy.",
+        existing: true,
+        message: `This number already belongs to ${existing.name}.`,
         data: existing,
       });
     }
@@ -277,7 +279,19 @@ export const updatePharmacyCustomer = async (req, res, next) => {
     };
 
     if (name !== undefined) updateFields.name = name.trim();
-    if (phone !== undefined) updateFields.phone = phone.trim();
+    if (phone !== undefined) {
+      const cleanPhone = normalizePhone(phone);
+      if (!cleanPhone) throw ApiError.badRequest("Phone number is required.");
+      const [other] = await db
+        .select({ id: pharmacyCustomers.id, name: pharmacyCustomers.name })
+        .from(pharmacyCustomers)
+        .where(and(eq(pharmacyCustomers.pharmacyId, pharmacyId), samePhone(pharmacyCustomers.phone, cleanPhone), sql`${pharmacyCustomers.id} <> ${id}`))
+        .limit(1);
+      if (other) {
+        throw ApiError.badRequest(`This phone number already belongs to ${other.name}. One number can only be used for one patient.`);
+      }
+      updateFields.phone = cleanPhone;
+    }
     if (email !== undefined) updateFields.email = email ? email.trim() : null;
     if (age !== undefined) updateFields.age = age ? parseInt(age, 10) : null;
     if (gender !== undefined) updateFields.gender = gender;

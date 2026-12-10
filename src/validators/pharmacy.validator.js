@@ -80,7 +80,8 @@ export const listPharmaciesQuerySchema = z.object({
 // ---------- Pharmacy auth ----------
 
 export const pharmacyLoginSchema = z.object({
-  pharmacyId: pharmacyIdField,
+  // optional: without it the pharmacy is found from the phone number + password
+  pharmacyId: z.preprocess((v) => (v === "" || v === null ? undefined : v), pharmacyIdField.optional()),
   phone: requiredString("Phone number", 50),
   password: z.string({ error: "Password is required." }).min(1, "Password is required."),
 });

@@ -2,10 +2,11 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { db } from "../db/index.js";
 import { pharmacies, pharmacyUsers } from "../db/schema.js";
-import { and, eq } from "drizzle-orm";
+import { and, eq, or } from "drizzle-orm";
 import { ApiError } from "../utils/ApiError.js";
 import { JWT_SECRET, JWT_EXPIRES_IN, PHARMACY_TOKEN_SCOPE } from "../middleware/pharmacyAuth.js";
 import { effectivePermissions } from "../utils/permissions.js";
+import { samePhone } from "../utils/phone.js";
 
 const INVALID_CREDENTIALS = "Invalid pharmacy ID, phone number or password.";
 
@@ -18,16 +19,28 @@ export const pharmacyLogin = async (req, res, next) => {
   try {
     const { pharmacyId, phone, password } = req.body;
 
-    const [row] = await db
+    // Same phone written differently ("+880 1712…", "01712…") still matches.
+    // Without a pharmacy ID, the pharmacy is found from the phone + password.
+    const phoneMatch = or(eq(pharmacyUsers.phone, String(phone).trim()), samePhone(pharmacyUsers.phone, phone));
+    const candidates = await db
       .select({ user: pharmacyUsers, pharmacy: pharmacies })
       .from(pharmacyUsers)
       .innerJoin(pharmacies, eq(pharmacyUsers.pharmacyId, pharmacies.id))
-      .where(and(eq(pharmacyUsers.pharmacyId, pharmacyId), eq(pharmacyUsers.phone, phone)));
+      .where(pharmacyId ? and(eq(pharmacyUsers.pharmacyId, pharmacyId), phoneMatch) : phoneMatch)
+      .limit(20);
 
     // Compare the password before revealing account/pharmacy status
-    if (!row || !(await bcrypt.compare(password, row.user.password))) {
-      throw ApiError.unauthorized(INVALID_CREDENTIALS);
+    const matches = [];
+    for (const c of candidates) {
+      if (await bcrypt.compare(password, c.user.password)) matches.push(c);
     }
+    if (!matches.length) throw ApiError.unauthorized(pharmacyId ? INVALID_CREDENTIALS : "Invalid phone number or password.");
+    if (matches.length > 1) {
+      throw ApiError.badRequest(
+        `This phone number works in more than one pharmacy (${matches.map((m) => `#${m.pharmacy.id}`).join(", ")}). Please enter your Pharmacy ID too.`
+      );
+    }
+    const row = matches[0];
 
     const { user, pharmacy } = row;
     if (!pharmacy.isActive) {

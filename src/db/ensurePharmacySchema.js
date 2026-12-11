@@ -162,5 +162,14 @@ export async function ensurePharmacySchema() {
     if (n) console.log(`   filled the missing buying price of ${n} medicine(s) from supplier purchases`);
   }
 
+  // Main branch: only one pharmacy can be the main branch (enforced by a partial unique index)
+  if (await tableExists("pharmacies")) {
+    await db.execute(sql`ALTER TABLE pharmacies ADD COLUMN IF NOT EXISTS is_main_branch BOOLEAN NOT NULL DEFAULT false;`);
+    await db.execute(sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS pharmacies_one_main_branch
+        ON pharmacies (is_main_branch) WHERE is_main_branch = true;
+    `);
+  }
+
   console.log("✅ Pharmacy schema ready!");
 }

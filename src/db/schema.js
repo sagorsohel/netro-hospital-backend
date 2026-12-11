@@ -618,6 +618,8 @@ export const pharmacies = pgTable("pharmacies", {
   email: varchar("email", { length: 255 }),
   licenseNo: varchar("license_no", { length: 100 }).notNull().unique(),
   isActive: boolean("is_active").notNull().default(true),
+  // only one pharmacy is the main branch (partial unique index in ensurePharmacySchema)
+  isMainBranch: boolean("is_main_branch").notNull().default(false),
   createdBy: varchar("created_by", { length: 64 }), // hospital admin user id
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),

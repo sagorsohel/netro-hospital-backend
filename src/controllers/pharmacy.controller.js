@@ -14,6 +14,16 @@ const findPharmacy = async (pharmacyId) => {
   return pharmacy;
 };
 
+/** the pharmacy that is the main branch right now (or null) */
+const currentMainBranch = async (exec = db) => {
+  const [row] = await exec
+    .select({ id: pharmacies.id, name: pharmacies.name })
+    .from(pharmacies)
+    .where(eq(pharmacies.isMainBranch, true))
+    .limit(1);
+  return row || null;
+};
+
 const ensureLicenseAvailable = async (licenseNo, excludeId) => {
   const conditions = [eq(pharmacies.licenseNo, licenseNo)];
   if (excludeId) conditions.push(ne(pharmacies.id, excludeId));
@@ -28,12 +38,19 @@ const ensureLicenseAvailable = async (licenseNo, excludeId) => {
  */
 export const createPharmacy = async (req, res, next) => {
   try {
-    const { owner, ...fields } = req.body;
+    const { owner, isMainBranch = false, ...fields } = req.body;
     await ensureLicenseAvailable(fields.licenseNo);
 
     const hashedPassword = await bcrypt.hash(owner.password, 10);
 
+    let previousMain = null;
     const result = await db.transaction(async (tx) => {
+      // only one main branch: the old one stops being main
+      if (isMainBranch) {
+        previousMain = await currentMainBranch(tx);
+        await tx.update(pharmacies).set({ isMainBranch: false, updatedAt: new Date() }).where(eq(pharmacies.isMainBranch, true));
+      }
+
       const [pharmacy] = await tx
         .insert(pharmacies)
         .values({
@@ -43,6 +60,7 @@ export const createPharmacy = async (req, res, next) => {
           email: fields.email || null,
           licenseNo: fields.licenseNo,
           isActive: true,
+          isMainBranch: Boolean(isMainBranch),
           createdBy: req.user.id,
         })
         .returning();
@@ -66,7 +84,9 @@ export const createPharmacy = async (req, res, next) => {
 
     res.status(201).json({
       success: true,
-      message: `Pharmacy #${result.id} created with owner ${result.owner.name}.`,
+      message:
+        `Pharmacy #${result.id} created with owner ${result.owner.name}.` +
+        (result.isMainBranch ? ` It is now the main branch${previousMain ? ` (was ${previousMain.name})` : ""}.` : ""),
       data: result,
     });
   } catch (error) {
@@ -114,6 +134,7 @@ export const getPharmacies = async (req, res, next) => {
           email: pharmacies.email,
           licenseNo: pharmacies.licenseNo,
           isActive: pharmacies.isActive,
+          isMainBranch: pharmacies.isMainBranch,
           createdAt: pharmacies.createdAt,
           updatedAt: pharmacies.updatedAt,
           userCount: sql`COALESCE(${userCounts.total}, 0)`.mapWith(Number),
@@ -121,7 +142,7 @@ export const getPharmacies = async (req, res, next) => {
         .from(pharmacies)
         .leftJoin(userCounts, eq(userCounts.pharmacyId, pharmacies.id))
         .where(where)
-        .orderBy(desc(pharmacies.id))
+        .orderBy(desc(pharmacies.isMainBranch), desc(pharmacies.id))
         .limit(limit)
         .offset(offset),
       db.select({ total: count() }).from(pharmacies).where(where),
@@ -218,6 +239,50 @@ export const updatePharmacyStatus = async (req, res, next) => {
       success: true,
       message: `Pharmacy #${pharmacyId} ${updated.isActive ? "activated" : "deactivated"}.`,
       data: updated,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc Make a pharmacy the main branch (the old main branch stops being main),
+ *       or remove the main-branch mark from it
+ * @route PATCH /api/v1/pharmacies/:pharmacyId/main-branch   { isMainBranch: true | false }
+ * @access Hospital Admin
+ */
+export const setMainBranch = async (req, res, next) => {
+  try {
+    const pharmacyId = Number(req.params.pharmacyId);
+    const pharmacy = await findPharmacy(pharmacyId);
+    const makeMain = req.body.isMainBranch;
+
+    if (makeMain && !pharmacy.isActive) {
+      throw ApiError.badRequest(`${pharmacy.name} is deactivated. Activate it before making it the main branch.`);
+    }
+
+    let previousMain = null;
+    const updated = await db.transaction(async (tx) => {
+      if (makeMain) {
+        previousMain = await currentMainBranch(tx);
+        await tx
+          .update(pharmacies)
+          .set({ isMainBranch: false, updatedAt: new Date() })
+          .where(and(eq(pharmacies.isMainBranch, true), ne(pharmacies.id, pharmacyId)));
+      }
+      const [row] = await tx
+        .update(pharmacies)
+        .set({ isMainBranch: makeMain, updatedAt: new Date() })
+        .where(eq(pharmacies.id, pharmacyId))
+        .returning();
+      return row;
+    });
+
+    const moved = previousMain && previousMain.id !== pharmacyId ? ` ${previousMain.name} is no longer the main branch.` : "";
+    res.json({
+      success: true,
+      message: makeMain ? `${updated.name} is now the main branch.${moved}` : `${updated.name} is no longer the main branch.`,
+      data: { ...updated, previousMainBranch: previousMain && previousMain.id !== pharmacyId ? previousMain : null },
     });
   } catch (error) {
     next(error);

@@ -5,6 +5,7 @@ import {
   getPharmacyById,
   updatePharmacy,
   updatePharmacyStatus,
+  setMainBranch,
   resetOwnerPassword,
 } from "../controllers/pharmacy.controller.js";
 import { verifyToken, requireRoles } from "../middleware/auth.js";
@@ -14,6 +15,7 @@ import {
   createPharmacySchema,
   updatePharmacySchema,
   pharmacyStatusSchema,
+  mainBranchSchema,
   listPharmaciesQuerySchema,
   resetPasswordSchema,
 } from "../validators/pharmacy.validator.js";
@@ -30,6 +32,7 @@ router.post("/", ...adminOnly, validate({ body: createPharmacySchema }), createP
 router.get("/:pharmacyId", ...adminOnly, withId, getPharmacyById);
 router.put("/:pharmacyId", ...adminOnly, withId, validate({ body: updatePharmacySchema }), updatePharmacy);
 router.patch("/:pharmacyId/status", ...adminOnly, withId, validate({ body: pharmacyStatusSchema }), updatePharmacyStatus);
+router.patch("/:pharmacyId/main-branch", ...adminOnly, withId, validate({ body: mainBranchSchema }), setMainBranch);
 router.post(
   "/:pharmacyId/reset-owner-password",
   ...adminOnly,

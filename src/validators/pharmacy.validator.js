@@ -45,6 +45,7 @@ const pharmacyFields = {
 
 export const createPharmacySchema = z.object({
   ...pharmacyFields,
+  isMainBranch: z.boolean({ error: "isMainBranch must be true or false." }).optional(),
   owner: z.object(
     {
       name: requiredString("Owner name"),
@@ -65,6 +66,10 @@ export const updatePharmacySchema = nonEmptyUpdate(
     licenseNo: pharmacyFields.licenseNo.optional(),
   })
 );
+
+export const mainBranchSchema = z.object({
+  isMainBranch: z.boolean({ error: "isMainBranch must be true or false." }),
+});
 
 export const pharmacyStatusSchema = z.object({
   isActive: z.boolean({ error: "isActive must be true or false." }),

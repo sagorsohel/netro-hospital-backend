@@ -6,6 +6,7 @@ import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
 import { normalizePhone, samePhone } from "../utils/phone.js";
+import { appCustomers } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 
 /**
@@ -560,6 +561,155 @@ export const settleCustomerDue = async (req, res, next) => {
       success: true,
       message: `৳${amount.toFixed(2)} received from ${customer.name}.`,
       data: result,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+
+// ---------------------------------------------------------------------------
+// App membership: a member can log in to the Netro Pharmacy app with this phone
+// ---------------------------------------------------------------------------
+
+const loadOwnCustomer = async (req) => {
+  const pharmacyId = resolvePharmacyId(req);
+  const [customer] = await db
+    .select()
+    .from(pharmacyCustomers)
+    .where(and(eq(pharmacyCustomers.pharmacyId, pharmacyId), eq(pharmacyCustomers.id, String(req.params.id))));
+  if (!customer) throw ApiError.notFound("Customer not found in this pharmacy.");
+  return { pharmacyId, customer };
+};
+
+const findAppAccount = async (phone) => {
+  const [acc] = await db.select().from(appCustomers).where(samePhone(appCustomers.phone, phone)).limit(1);
+  return acc || null;
+};
+
+const membershipView = (customer, acc) => ({
+  customerId: customer.id,
+  appMember: Boolean(acc?.isActive),
+  memberCode: acc?.memberCode || customer.customerCode || null,
+  passwordSet: Boolean(acc?.password),
+  memberSince: customer.memberSince || acc?.createdAt || null,
+  lastLoginAt: acc?.lastLoginAt || null,
+});
+
+/**
+ * @desc See a customer's app membership
+ * @route GET /api/v1/pharmacy-customers/:id/membership
+ */
+export const getMembership = async (req, res, next) => {
+  try {
+    const { customer } = await loadOwnCustomer(req);
+    const acc = await findAppAccount(customer.phone);
+    res.json({ success: true, data: membershipView(customer, acc) });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc Give app membership. The customer then opens the app, enters this phone and
+ *       the Member ID, sets a password and logs in.
+ * @route POST /api/v1/pharmacy-customers/:id/membership
+ */
+export const giveMembership = async (req, res, next) => {
+  try {
+    const { pharmacyId, customer } = await loadOwnCustomer(req);
+    const phone = normalizePhone(customer.phone);
+    if (!phone || phone.replace(/\D/g, "").length < 10 || phone === "01700000000") {
+      throw ApiError.badRequest("This customer needs a real phone number before getting app membership.");
+    }
+
+    // Member ID = the customer code (made now if this customer has none)
+    let memberCode = customer.customerCode;
+    if (!memberCode) {
+      memberCode = `CUST-${pharmacyId}-${Math.floor(1000 + Math.random() * 9000)}`;
+      await db.update(pharmacyCustomers).set({ customerCode: memberCode }).where(eq(pharmacyCustomers.id, customer.id));
+    }
+
+    const now = new Date();
+    let acc = await findAppAccount(phone);
+    if (acc) {
+      // same phone already had an app account: switch it on again (keeps its password and Member ID)
+      [acc] = await db
+        .update(appCustomers)
+        .set({ isActive: true, name: customer.name, pharmacyId, pharmacyCustomerId: customer.id, updatedAt: now })
+        .where(eq(appCustomers.id, acc.id))
+        .returning();
+    } else {
+      [acc] = await db
+        .insert(appCustomers)
+        .values({
+          id: generateId("acu"),
+          phone,
+          name: customer.name,
+          memberCode,
+          address: customer.address || null,
+          pharmacyId,
+          pharmacyCustomerId: customer.id,
+          isActive: true,
+        })
+        .returning();
+    }
+    const [updated] = await db
+      .update(pharmacyCustomers)
+      .set({ appMember: true, memberSince: customer.memberSince || now, updatedAt: now })
+      .where(eq(pharmacyCustomers.id, customer.id))
+      .returning();
+
+    res.json({
+      success: true,
+      message: acc.password
+        ? `${customer.name} is an app member again and can log in with ${phone}.`
+        : `${customer.name} is now an app member. In the app they enter ${phone} and Member ID ${acc.memberCode}, set a password, then log in.`,
+      data: membershipView(updated, acc),
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc Remove app membership (they can no longer log in; orders and history stay)
+ * @route DELETE /api/v1/pharmacy-customers/:id/membership
+ */
+export const removeMembership = async (req, res, next) => {
+  try {
+    const { customer } = await loadOwnCustomer(req);
+    const acc = await findAppAccount(customer.phone);
+    if (acc) await db.update(appCustomers).set({ isActive: false, updatedAt: new Date() }).where(eq(appCustomers.id, acc.id));
+    const [updated] = await db
+      .update(pharmacyCustomers)
+      .set({ appMember: false, updatedAt: new Date() })
+      .where(eq(pharmacyCustomers.id, customer.id))
+      .returning();
+    res.json({ success: true, message: `${customer.name} can no longer log in to the app.`, data: membershipView(updated, acc && { ...acc, isActive: false }) });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * @desc Customer forgot the app password: clear it so they can set a new one with their Member ID
+ * @route POST /api/v1/pharmacy-customers/:id/membership/reset-password
+ */
+export const resetMemberPassword = async (req, res, next) => {
+  try {
+    const { customer } = await loadOwnCustomer(req);
+    const acc = await findAppAccount(customer.phone);
+    if (!acc || !acc.isActive) throw ApiError.badRequest("This customer does not have app membership.");
+    const [updated] = await db
+      .update(appCustomers)
+      .set({ password: null, updatedAt: new Date() })
+      .where(eq(appCustomers.id, acc.id))
+      .returning();
+    res.json({
+      success: true,
+      message: `Password cleared. ${customer.name} can set a new one in the app with Member ID ${updated.memberCode}.`,
+      data: membershipView(customer, updated),
     });
   } catch (error) {
     next(error);

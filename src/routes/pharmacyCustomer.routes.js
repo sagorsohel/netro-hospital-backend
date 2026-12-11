@@ -7,6 +7,10 @@ import {
   deletePharmacyCustomer,
   getCustomerHistory,
   settleCustomerDue,
+  getMembership,
+  giveMembership,
+  removeMembership,
+  resetMemberPassword,
 } from "../controllers/pharmacyCustomer.controller.js";
 import { verifyPharmacyAccess } from "../middleware/pharmacyAuth.js";
 import { requirePermission } from "../utils/permissions.js";
@@ -22,6 +26,12 @@ router.route("/")
 
 router.get("/:id/history", getCustomerHistory);
 router.post("/:id/payments", requirePermission("customers"), settleCustomerDue);
+
+// app membership (login to the Netro Pharmacy app)
+router.get("/:id/membership", getMembership);
+router.post("/:id/membership", requirePermission("customers"), giveMembership);
+router.delete("/:id/membership", requirePermission("customers"), removeMembership);
+router.post("/:id/membership/reset-password", requirePermission("customers"), resetMemberPassword);
 
 router.route("/:id")
   .get(getPharmacyCustomerById)

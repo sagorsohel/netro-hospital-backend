@@ -171,5 +171,78 @@ export async function ensurePharmacySchema() {
     `);
   }
 
+  // ---- Customer app: membership, online orders, push notifications (all new tables/columns)
+  if (await tableExists("pharmacies")) {
+    await db.execute(sql`
+      ALTER TABLE pharmacies
+        ADD COLUMN IF NOT EXISTS online_orders_enabled BOOLEAN NOT NULL DEFAULT true,
+        ADD COLUMN IF NOT EXISTS delivery_enabled BOOLEAN NOT NULL DEFAULT true,
+        ADD COLUMN IF NOT EXISTS pickup_enabled BOOLEAN NOT NULL DEFAULT true,
+        ADD COLUMN IF NOT EXISTS delivery_charge NUMERIC(10, 2) NOT NULL DEFAULT 0;
+    `);
+  }
+  if (await tableExists("pharmacy_customers")) {
+    await db.execute(sql`
+      ALTER TABLE pharmacy_customers
+        ADD COLUMN IF NOT EXISTS app_member BOOLEAN NOT NULL DEFAULT false,
+        ADD COLUMN IF NOT EXISTS member_since TIMESTAMP;
+    `);
+  }
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS app_customers (
+      id VARCHAR(64) PRIMARY KEY,
+      phone VARCHAR(20) NOT NULL UNIQUE,
+      name VARCHAR(255) NOT NULL,
+      member_code VARCHAR(64) NOT NULL,
+      password VARCHAR(255),
+      address VARCHAR(500),
+      pharmacy_id INTEGER,
+      pharmacy_customer_id VARCHAR(64),
+      is_active BOOLEAN NOT NULL DEFAULT true,
+      last_login_at TIMESTAMP,
+      created_at TIMESTAMP DEFAULT now(),
+      updated_at TIMESTAMP DEFAULT now()
+    );
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS online_orders (
+      id VARCHAR(64) PRIMARY KEY,
+      order_no VARCHAR(40) NOT NULL UNIQUE,
+      app_customer_id VARCHAR(64) NOT NULL,
+      pharmacy_id INTEGER NOT NULL,
+      customer_name VARCHAR(255) NOT NULL,
+      phone VARCHAR(20) NOT NULL,
+      status VARCHAR(30) NOT NULL DEFAULT 'pending',
+      fulfillment VARCHAR(20) NOT NULL DEFAULT 'delivery',
+      delivery_address VARCHAR(500),
+      note VARCHAR(500),
+      prescription_url VARCHAR(500),
+      items JSONB NOT NULL DEFAULT '[]'::jsonb,
+      subtotal NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      delivery_charge NUMERIC(10, 2) NOT NULL DEFAULT 0,
+      total NUMERIC(12, 2) NOT NULL DEFAULT 0,
+      payment_method VARCHAR(40) NOT NULL DEFAULT 'Cash on delivery',
+      invoice_id VARCHAR(64),
+      invoice_no VARCHAR(100),
+      cancel_reason VARCHAR(300),
+      timeline JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_at TIMESTAMP DEFAULT now(),
+      updated_at TIMESTAMP DEFAULT now()
+    );
+  `);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS online_orders_customer_idx ON online_orders (app_customer_id, created_at);`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS online_orders_pharmacy_idx ON online_orders (pharmacy_id, status, created_at);`);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS push_tokens (
+      token VARCHAR(255) PRIMARY KEY,
+      owner_type VARCHAR(20) NOT NULL,
+      owner_id VARCHAR(64) NOT NULL,
+      pharmacy_id INTEGER,
+      platform VARCHAR(20),
+      updated_at TIMESTAMP DEFAULT now()
+    );
+  `);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS push_tokens_owner_idx ON push_tokens (owner_type, owner_id);`);
+
   console.log("✅ Pharmacy schema ready!");
 }

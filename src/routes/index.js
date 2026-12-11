@@ -39,6 +39,10 @@ import pharmacyReportRoutes from "./pharmacyReport.routes.js";
 import pharmacyExpenseRoutes from "./pharmacyExpense.routes.js";
 import pharmacySellerRoutes from "./pharmacySeller.routes.js";
 import pharmacyResetRoutes from "./pharmacyReset.routes.js";
+import customerAuthRoutes from "./customerAuth.routes.js";
+import shopRoutes from "./shop.routes.js";
+import onlineOrderRoutes from "./onlineOrder.routes.js";
+import pushTokenRoutes from "./pushToken.routes.js";
 
 // API v1 — mounted at /api/v1 in app.js
 const router = Router();
@@ -92,5 +96,11 @@ router.use("/pharmacies", pharmacyRoutes);
 router.use("/medicines", medicineRoutes);
 router.use("/pharmacy-invoices", pharmacyInvoiceRoutes);
 router.use("/upload", uploadRoutes);
+
+// Customer app (members): login, shop, orders — and push notifications for every app user
+router.use("/customer-auth", customerAuthRoutes);
+router.use("/shop", shopRoutes);
+router.use("/online-orders", onlineOrderRoutes);
+router.use("/push-tokens", pushTokenRoutes);
 
 export default router;

@@ -75,6 +75,7 @@ export const pharmacyLogin = async (req, res, next) => {
         name: pharmacy.name,
         address: pharmacy.address,
         phone: pharmacy.phone,
+        isMainBranch: Boolean(pharmacy.isMainBranch),
       },
     });
   } catch (error) {
@@ -97,6 +98,7 @@ export const getPharmacyMe = async (req, res, next) => {
         phone: pharmacies.phone,
         email: pharmacies.email,
         licenseNo: pharmacies.licenseNo,
+        isMainBranch: pharmacies.isMainBranch,
       })
       .from(pharmacies)
       .where(eq(pharmacies.id, req.actor.pharmacyId));

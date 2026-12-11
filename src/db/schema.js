@@ -620,6 +620,11 @@ export const pharmacies = pgTable("pharmacies", {
   isActive: boolean("is_active").notNull().default(true),
   // only one pharmacy is the main branch (partial unique index in ensurePharmacySchema)
   isMainBranch: boolean("is_main_branch").notNull().default(false),
+  // customer app (online orders go to the main branch)
+  onlineOrdersEnabled: boolean("online_orders_enabled").notNull().default(true),
+  deliveryEnabled: boolean("delivery_enabled").notNull().default(true),
+  pickupEnabled: boolean("pickup_enabled").notNull().default(true),
+  deliveryCharge: numeric("delivery_charge", { precision: 10, scale: 2 }).notNull().default("0"),
   createdBy: varchar("created_by", { length: 64 }), // hospital admin user id
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
@@ -669,6 +674,9 @@ export const pharmacyCustomers = pgTable(
     refDoctor: varchar("ref_doctor", { length: 255 }),
     totalOrders: integer("total_orders").default(0),
     totalSpent: numeric("total_spent", { precision: 12, scale: 2 }).default("0.00"),
+    // given app membership: can log in to the Netro Pharmacy app with this phone
+    appMember: boolean("app_member").notNull().default(false),
+    memberSince: timestamp("member_since"),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at").defaultNow(),
     updatedAt: timestamp("updated_at").defaultNow(),
@@ -864,4 +872,60 @@ export const pharmacyCustomerPayments = pgTable("pharmacy_customer_payments", {
   createdById: varchar("created_by_id", { length: 64 }),
   createdByName: varchar("created_by_name", { length: 255 }),
   createdAt: timestamp("created_at").defaultNow(),
+});
+
+// ---- Customer app (members order medicine from the main branch) ----
+
+// A member's app login. One per phone number. Created when a pharmacy gives membership;
+// password stays empty until the customer sets it in the app (with their Member ID).
+export const appCustomers = pgTable("app_customers", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  phone: varchar("phone", { length: 20 }).notNull().unique(),
+  name: varchar("name", { length: 255 }).notNull(),
+  memberCode: varchar("member_code", { length: 64 }).notNull(),
+  password: varchar("password", { length: 255 }),
+  address: varchar("address", { length: 500 }),
+  pharmacyId: integer("pharmacy_id"),
+  pharmacyCustomerId: varchar("pharmacy_customer_id", { length: 64 }),
+  isActive: boolean("is_active").notNull().default(true),
+  lastLoginAt: timestamp("last_login_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// An order placed in the app. Items/timeline are kept as JSON like pharmacy_invoices.items.
+export const onlineOrders = pgTable("online_orders", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  orderNo: varchar("order_no", { length: 40 }).notNull().unique(),
+  appCustomerId: varchar("app_customer_id", { length: 64 }).notNull(),
+  pharmacyId: integer("pharmacy_id").notNull(),
+  customerName: varchar("customer_name", { length: 255 }).notNull(),
+  phone: varchar("phone", { length: 20 }).notNull(),
+  // pending -> confirmed -> packed -> out_for_delivery | ready_for_pickup -> completed ; cancelled
+  status: varchar("status", { length: 30 }).notNull().default("pending"),
+  fulfillment: varchar("fulfillment", { length: 20 }).notNull().default("delivery"),
+  deliveryAddress: varchar("delivery_address", { length: 500 }),
+  note: varchar("note", { length: 500 }),
+  prescriptionUrl: varchar("prescription_url", { length: 500 }),
+  items: jsonb("items").notNull().default([]),
+  subtotal: numeric("subtotal", { precision: 12, scale: 2 }).notNull().default("0"),
+  deliveryCharge: numeric("delivery_charge", { precision: 10, scale: 2 }).notNull().default("0"),
+  total: numeric("total", { precision: 12, scale: 2 }).notNull().default("0"),
+  paymentMethod: varchar("payment_method", { length: 40 }).notNull().default("Cash on delivery"),
+  invoiceId: varchar("invoice_id", { length: 64 }),
+  invoiceNo: varchar("invoice_no", { length: 100 }),
+  cancelReason: varchar("cancel_reason", { length: 300 }),
+  timeline: jsonb("timeline").notNull().default([]),
+  createdAt: timestamp("created_at").defaultNow(),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// Expo push tokens of logged-in phones (customer / pharmacy_user / hospital_user)
+export const pushTokens = pgTable("push_tokens", {
+  token: varchar("token", { length: 255 }).primaryKey(),
+  ownerType: varchar("owner_type", { length: 20 }).notNull(),
+  ownerId: varchar("owner_id", { length: 64 }).notNull(),
+  pharmacyId: integer("pharmacy_id"),
+  platform: varchar("platform", { length: 20 }),
+  updatedAt: timestamp("updated_at").defaultNow(),
 });

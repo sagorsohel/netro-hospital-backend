@@ -5,11 +5,13 @@ import { appCustomers } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { normalizePhone, samePhone } from "../utils/phone.js";
 import { signCustomerToken } from "../middleware/customerAuth.js";
+import { generateId } from "../utils/generateId.js";
 
 /**
- * Customer app login (members only).
- * A pharmacy gives membership -> the customer sets a password once in the app
- * (proving it is them with the Member ID from their card / cash memo) -> logs in.
+ * Customer app login. Two ways to get an account:
+ *  1. A pharmacy gives membership -> the customer sets a password once in the app
+ *     (proving it is them with the Member ID from their card / cash memo) -> logs in.
+ *  2. The customer creates an account in the app (name, phone, password) -> logs in.
  */
 
 const findByPhone = async (phone) => {
@@ -28,6 +30,19 @@ const publicCustomer = (c) => ({
   pharmacyId: c.pharmacyId,
   role: "customer",
 });
+
+/** Bangladesh mobile number: 01[3-9] + 8 digits */
+const isBdMobile = (p) => /^01[3-9]\d{8}$/.test(p);
+
+/** Member ID for an account made in the app, e.g. NP-482913 (unique) */
+const newAppMemberCode = async () => {
+  for (let i = 0; i < 8; i += 1) {
+    const code = `NP-${Math.floor(100000 + Math.random() * 900000)}`;
+    const [taken] = await db.select({ id: appCustomers.id }).from(appCustomers).where(eq(appCustomers.memberCode, code)).limit(1);
+    if (!taken) return code;
+  }
+  return `NP-${Date.now().toString().slice(-8)}`;
+};
 
 const passwordOk = (p) => typeof p === "string" && p.length >= 6 && p.length <= 100;
 
@@ -57,7 +72,7 @@ export const customerSetPassword = async (req, res, next) => {
     if (!passwordOk(password)) throw ApiError.badRequest("Password must be at least 6 characters.");
     const c = await findByPhone(phone);
     if (!c || !c.isActive) {
-      throw ApiError.notFound("This number does not have app membership. Ask the pharmacy to give you membership first.");
+      throw ApiError.notFound("This number has no membership from the pharmacy. Create a new account instead, or ask the pharmacy for membership.");
     }
     if (c.password) {
       throw ApiError.conflict("Your password is already set. Please log in. Forgot it? Ask the pharmacy to reset it.");
@@ -73,6 +88,67 @@ export const customerSetPassword = async (req, res, next) => {
       .where(eq(appCustomers.id, c.id))
       .returning();
     res.json({ success: true, message: "Password set. Welcome!", token: signCustomerToken(updated), user: publicCustomer(updated) });
+  } catch (e) {
+    next(e);
+  }
+};
+
+/**
+ * @desc New account from the app (no pharmacy visit needed)
+ * @route POST /api/v1/customer-auth/register  { name, phone, password, address? }
+ */
+export const customerRegister = async (req, res, next) => {
+  try {
+    const name = String(req.body?.name || "").trim().slice(0, 255);
+    const phone = normalizePhone(req.body?.phone);
+    const password = req.body?.password;
+    const address = String(req.body?.address || "").trim().slice(0, 500) || null;
+    if (name.length < 2) throw ApiError.badRequest("Write your name.");
+    if (!isBdMobile(phone)) throw ApiError.badRequest("Write a correct mobile number, like 017XXXXXXXX.");
+    if (!passwordOk(password)) throw ApiError.badRequest("Password must be at least 6 characters.");
+
+    const existing = await findByPhone(phone);
+    if (existing) {
+      if (!existing.isActive) {
+        throw ApiError.forbidden("This number's account is switched off. Please contact the pharmacy.");
+      }
+      if (!existing.password) {
+        // the pharmacy already made this number a member: they set the password with the Member ID
+        return res.status(409).json({
+          success: false,
+          code: "MEMBER_SET_PASSWORD",
+          message: "This number already has membership from the pharmacy. Set your password with your Member ID.",
+        });
+      }
+      return res.status(409).json({
+        success: false,
+        code: "ACCOUNT_EXISTS",
+        message: "An account with this number already exists. Please log in. Forgot the password? Ask the pharmacy to reset it.",
+      });
+    }
+
+    const now = new Date();
+    let created;
+    try {
+      [created] = await db
+        .insert(appCustomers)
+        .values({
+          id: generateId("acu"),
+          phone,
+          name,
+          memberCode: await newAppMemberCode(),
+          password: await bcrypt.hash(password, 10),
+          address,
+          isActive: true,
+          lastLoginAt: now,
+        })
+        .returning();
+    } catch (e) {
+      // two sign-ups with the same number at the same moment
+      if (String(e?.code) === "23505") throw ApiError.conflict("An account with this number already exists. Please log in.");
+      throw e;
+    }
+    res.status(201).json({ success: true, message: "Account created. Welcome!", token: signCustomerToken(created), user: publicCustomer(created) });
   } catch (e) {
     next(e);
   }

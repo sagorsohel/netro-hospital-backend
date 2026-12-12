@@ -46,6 +46,11 @@ export const getPharmacyInvoices = async (req, res, next) => {
     } else if (status && status !== "all") {
       conditions.push(eq(pharmacyInvoices.status, status));
     }
+    // where the sale came from: counter (POS) or the customer app
+    // (app sales made before the "source" column existed are found by their payment text)
+    const isAppSale = sql`(coalesce(${pharmacyInvoices.source}, 'pos') = 'app' OR coalesce(${pharmacyInvoices.paymentMethod}, '') ILIKE 'Online order%')`;
+    if (req.query.source === "app") conditions.push(isAppSale);
+    else if (req.query.source === "pos") conditions.push(sql`NOT (${isAppSale})`);
     if (typeof req.query.customerId === "string" && req.query.customerId.trim()) {
       conditions.push(eq(pharmacyInvoices.customerId, req.query.customerId.trim()));
     }
@@ -172,6 +177,9 @@ export const createPharmacyInvoice = async (req, res, next) => {
       cashReceived,
     } = req.body;
 
+    // set only by the server itself when an app order is delivered (never from the request body)
+    const internal = req.internalSale || null;
+
     await checkDiscountLimits(items, discountAmount);
     const itemsWithCost = await attachItemCosts(items);
 
@@ -261,6 +269,9 @@ export const createPharmacyInvoice = async (req, res, next) => {
           discountNote: money(discountAmount) > 0 ? note : null,
           cashReceived: cashGiven === null ? null : cashGiven.toFixed(2),
           changeAmount: changeBack === null ? null : changeBack.toFixed(2),
+          source: internal?.source || "pos",
+          deliveryCharge: money(internal?.deliveryCharge).toFixed(2),
+          onlineOrderId: internal?.onlineOrderId || null,
           whatsappSent: Boolean(whatsappSent),
           smsSent: Boolean(smsSent),
           items: itemsWithCost,
@@ -273,7 +284,8 @@ export const createPharmacyInvoice = async (req, res, next) => {
         .returning();
 
       // Decrement stock for sold medicines
-      for (const item of items) {
+      // (an app order's medicines were already taken out of stock when it was confirmed)
+      for (const item of internal?.stockAlreadyTaken ? [] : items) {
         if (item.medicineId && item.quantity) {
           // strips are sold as N strips but stock is kept in pieces
           const qtyInPieces = Number(item.piecesDeducted) || Number(item.quantity);

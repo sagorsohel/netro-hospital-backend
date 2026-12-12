@@ -10,6 +10,7 @@ import { users } from "./db/schema.js";
 import { seedDatabase } from "./db/seed.js";
 import { ensureShareholderSchema } from "./db/ensureShareholderSchema.js";
 import { ensurePharmacySchema } from "./db/ensurePharmacySchema.js";
+import { startReminderPushes } from "./utils/reminders.js";
 
 const PORT = process.env.PORT || 5000;
 
@@ -42,4 +43,7 @@ app.listen(PORT, async () => {
   } catch (err) {
     console.warn("⚠️ Pharmacy schema update failed:", err.message);
   }
+
+  // medicine-time pushes for phones that have not set up their alarms yet
+  startReminderPushes();
 });

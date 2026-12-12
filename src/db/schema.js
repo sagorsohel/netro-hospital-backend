@@ -185,6 +185,10 @@ export const pharmacyInvoices = pgTable("pharmacy_invoices", {
   discountNote: varchar("discount_note", { length: 300 }),
   cashReceived: numeric("cash_received", { precision: 12, scale: 2 }),
   changeAmount: numeric("change_amount", { precision: 12, scale: 2 }),
+  // "pos" = counter sale, "app" = delivered order from the customer app
+  source: varchar("source", { length: 20 }).default("pos"),
+  deliveryCharge: numeric("delivery_charge", { precision: 10, scale: 2 }).default("0"),
+  onlineOrderId: varchar("online_order_id", { length: 64 }),
   createdAt: timestamp("created_at").defaultNow(),
 });
 
@@ -889,6 +893,10 @@ export const appCustomers = pgTable("app_customers", {
   pharmacyCustomerId: varchar("pharmacy_customer_id", { length: 64 }),
   isActive: boolean("is_active").notNull().default(true),
   lastLoginAt: timestamp("last_login_at"),
+  // medicine reminders: bumped when the pharmacy changes them; the phone reports what it has set up
+  remindersVersion: integer("reminders_version").notNull().default(0),
+  remindersSyncedVersion: integer("reminders_synced_version").notNull().default(0),
+  remindersSyncedUntil: varchar("reminders_synced_until", { length: 10 }),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
@@ -915,6 +923,8 @@ export const onlineOrders = pgTable("online_orders", {
   invoiceId: varchar("invoice_id", { length: 64 }),
   invoiceNo: varchar("invoice_no", { length: 100 }),
   cancelReason: varchar("cancel_reason", { length: 300 }),
+  // true once confirmed: the medicines were taken out of stock for this order
+  stockHeld: boolean("stock_held").notNull().default(false),
   timeline: jsonb("timeline").notNull().default([]),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
@@ -927,5 +937,27 @@ export const pushTokens = pgTable("push_tokens", {
   ownerId: varchar("owner_id", { length: 64 }).notNull(),
   pharmacyId: integer("pharmacy_id"),
   platform: varchar("platform", { length: 20 }),
+  updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// Medicine reminders for an app customer, set by the main branch.
+// times = ["08:00","14:00","21:00"] (Dhaka time); dates are "YYYY-MM-DD"; end_date null = no end.
+export const medicineReminders = pgTable("medicine_reminders", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  appCustomerId: varchar("app_customer_id", { length: 64 }).notNull(),
+  pharmacyId: integer("pharmacy_id").notNull(),
+  medicineId: varchar("medicine_id", { length: 64 }),
+  medicineName: varchar("medicine_name", { length: 255 }).notNull(),
+  generic: varchar("generic", { length: 255 }),
+  dose: varchar("dose", { length: 100 }),
+  times: jsonb("times").notNull().default([]),
+  meal: varchar("meal", { length: 20 }),
+  note: varchar("note", { length: 300 }),
+  startDate: varchar("start_date", { length: 10 }).notNull(),
+  endDate: varchar("end_date", { length: 10 }),
+  isActive: boolean("is_active").notNull().default(true),
+  createdById: varchar("created_by_id", { length: 64 }),
+  createdByName: varchar("created_by_name", { length: 255 }),
+  createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });

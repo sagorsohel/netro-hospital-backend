@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { getShopInfo, getShopMedicines, getShopCategories, createOrder, getMyOrders, getMyOrder, cancelMyOrder } from "../controllers/shop.controller.js";
 import { verifyCustomerToken } from "../middleware/customerAuth.js";
+import { getMyReminders, markRemindersSynced } from "../controllers/medicineReminder.controller.js";
 import { singleFileFromFields } from "../middleware/upload.js";
 import { uploadBufferToCloudinary } from "../config/cloudinary.js";
 
@@ -15,6 +16,10 @@ router.get("/orders", getMyOrders);
 router.post("/orders", createOrder);
 router.get("/orders/:id", getMyOrder);
 router.post("/orders/:id/cancel", cancelMyOrder);
+
+// medicine reminders set by the main branch (the phone turns them into alarms)
+router.get("/reminders", getMyReminders);
+router.post("/reminders/synced", markRemindersSynced);
 
 // prescription photo for an order
 router.post("/prescription", singleFileFromFields("file"), async (req, res, next) => {

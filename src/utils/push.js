@@ -11,7 +11,7 @@ import { effectivePermissions } from "./permissions.js";
 const EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send";
 const isExpoToken = (t) => typeof t === "string" && /^Expo(nent)?PushToken\[.+\]$/.test(t);
 
-export const sendPush = async (tokens, { title, body, data = {} }) => {
+export const sendPush = async (tokens, { title, body, data = {}, channelId = "orders" }) => {
   const list = [...new Set(tokens.filter(isExpoToken))];
   if (!list.length) return { sent: 0 };
   let sent = 0;
@@ -21,7 +21,7 @@ export const sendPush = async (tokens, { title, body, data = {} }) => {
       const res = await fetch(EXPO_PUSH_URL, {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json" },
-        body: JSON.stringify(chunk.map((to) => ({ to, title, body, data, sound: "default", channelId: "orders", priority: "high" }))),
+        body: JSON.stringify(chunk.map((to) => ({ to, title, body, data, sound: "default", channelId, priority: "high" }))),
       });
       const json = await res.json().catch(() => ({}));
       const tickets = Array.isArray(json?.data) ? json.data : [];

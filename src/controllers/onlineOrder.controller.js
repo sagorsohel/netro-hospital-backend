@@ -13,7 +13,9 @@ import { createPharmacyInvoice } from "./pharmacyInvoice.controller.js";
 /**
  * Online orders, for the pharmacy that receives them (the main branch).
  * Staff confirm -> pack -> send out / ready for pickup -> mark delivered.
- * Stock is taken and a normal sale invoice is made only when the order is delivered.
+ * Confirm: the medicines are taken out of stock (kept aside for this order, so the counter can't sell them).
+ * Cancel after confirm: they go back to stock.
+ * Delivered: a normal sale invoice is made (source "app", delivery charge included) — counted in sales & profit.
  */
 
 // pharmacy users see their own pharmacy; hospital admins may pass ?pharmacyId (or see all)
@@ -72,17 +74,53 @@ export const getOnlineOrders = async (req, res, next) => {
   }
 };
 
-/** @route GET /api/v1/online-orders/summary  (badge numbers for the menu) */
+/**
+ * @route GET /api/v1/online-orders/summary
+ * badge numbers for the menu + today's numbers (Dhaka day) for the Online Orders page
+ */
 export const getOnlineOrderSummary = async (req, res, next) => {
   try {
     const pid = scopePharmacyId(req);
-    const rows = await db
-      .select({ status: onlineOrders.status, n: sql`count(*)`.mapWith(Number) })
-      .from(onlineOrders)
-      .where(combineConditions([...(pid ? [eq(onlineOrders.pharmacyId, pid)] : []), inArray(onlineOrders.status, ACTIVE_STATUSES)]))
-      .groupBy(onlineOrders.status);
-    const by = Object.fromEntries(rows.map((r) => [r.status, r.n]));
-    res.json({ success: true, data: { pending: by.pending || 0, active: rows.reduce((a, r) => a + r.n, 0) } });
+    const mine = pid ? [eq(onlineOrders.pharmacyId, pid)] : [];
+    // "today" in Dhaka (UTC+6); timestamps are stored in UTC
+    const isToday = sql`(${onlineOrders.updatedAt} + interval '6 hours')::date = (now() at time zone 'utc' + interval '6 hours')::date`;
+    const [rows, [today], [cancelledToday]] = await Promise.all([
+      db
+        .select({ status: onlineOrders.status, n: sql`count(*)`.mapWith(Number), total: sql`coalesce(sum(${onlineOrders.total}), 0)`.mapWith(Number) })
+        .from(onlineOrders)
+        .where(combineConditions([...mine, inArray(onlineOrders.status, ACTIVE_STATUSES)]))
+        .groupBy(onlineOrders.status),
+      db
+        .select({
+          n: sql`count(*)`.mapWith(Number),
+          total: sql`coalesce(sum(${onlineOrders.total}), 0)`.mapWith(Number),
+          delivery: sql`coalesce(sum(${onlineOrders.deliveryCharge}), 0)`.mapWith(Number),
+        })
+        .from(onlineOrders)
+        .where(combineConditions([...mine, eq(onlineOrders.status, "completed"), isToday])),
+      db
+        .select({ n: sql`count(*)`.mapWith(Number) })
+        .from(onlineOrders)
+        .where(combineConditions([...mine, eq(onlineOrders.status, "cancelled"), isToday])),
+    ]);
+    const by = Object.fromEntries(rows.map((r) => [r.status, r]));
+    const r2 = (n) => Math.round(n * 100) / 100;
+    res.json({
+      success: true,
+      data: {
+        pending: by.pending?.n || 0,
+        active: rows.reduce((a, r) => a + r.n, 0),
+        today: {
+          delivered: today?.n || 0,
+          amount: r2(today?.total || 0),
+          deliveryCharges: r2(today?.delivery || 0),
+          cancelled: cancelledToday?.n || 0,
+        },
+        // cash the delivery person should bring back (orders on the way now)
+        onTheWay: { orders: by.out_for_delivery?.n || 0, cashToCollect: r2(by.out_for_delivery?.total || 0) },
+        readyForPickup: { orders: by.ready_for_pickup?.n || 0, cashToCollect: r2(by.ready_for_pickup?.total || 0) },
+      },
+    });
   } catch (e) {
     next(e);
   }
@@ -102,7 +140,42 @@ export const getOnlineOrder = async (req, res, next) => {
   }
 };
 
-/** every line still has enough stock? (checked when confirming and when delivering) */
+/** pieces needed per medicine for an order */
+const piecesNeeded = (items) => {
+  const need = new Map();
+  for (const i of items || []) {
+    if (!i?.medicineId) continue;
+    need.set(i.medicineId, (need.get(i.medicineId) || 0) + Number(i.piecesDeducted || i.quantity || 0));
+  }
+  return need;
+};
+
+/** take the order's medicines out of stock (inside a transaction); fails if any line is short */
+const holdStock = async (tx, items) => {
+  for (const [id, pieces] of piecesNeeded(items)) {
+    if (!pieces) continue;
+    const done = await tx
+      .update(medicines)
+      .set({ totalPieces: sql`${medicines.totalPieces} - ${pieces}` })
+      .where(and(eq(medicines.id, id), sql`${medicines.totalPieces} >= ${pieces}`))
+      .returning({ id: medicines.id });
+    if (!done.length) {
+      const [m] = await tx.select({ name: medicines.name, totalPieces: medicines.totalPieces }).from(medicines).where(eq(medicines.id, id));
+      if (!m) throw ApiError.badRequest("A medicine in this order was deleted from stock. Cancel the order or call the customer.");
+      throw ApiError.badRequest(`Not enough stock: ${m.name} has ${m.totalPieces} pcs, the order needs ${pieces}.`);
+    }
+  }
+};
+
+/** put the order's medicines back in stock (cancelled after confirm) */
+const releaseStock = async (tx, items) => {
+  for (const [id, pieces] of piecesNeeded(items)) {
+    if (!pieces) continue;
+    await tx.update(medicines).set({ totalPieces: sql`${medicines.totalPieces} + ${pieces}` }).where(eq(medicines.id, id));
+  }
+};
+
+/** every line still has enough stock? (orders confirmed before stock was held are checked at delivery) */
 const checkStock = async (items) => {
   const need = new Map();
   for (const i of items || []) need.set(i.medicineId, (need.get(i.medicineId) || 0) + Number(i.piecesDeducted || i.quantity || 0));
@@ -144,14 +217,20 @@ const pharmacyCustomerFor = async (order, pharmacyId) => {
   return created;
 };
 
-/** makes the normal sale invoice (takes stock, adds to the patient's history) through the POS code */
+/**
+ * makes the normal sale invoice (adds to the patient's history and the accounts) through the POS code.
+ * Delivery charge is part of the bill; stock is not taken again when it was held at confirm.
+ */
 const createSaleForOrder = (req, order, customer) =>
   new Promise((resolve, reject) => {
+    const delivery = Number(order.deliveryCharge || 0);
+    const total = (Number(order.subtotal) + delivery).toFixed(2);
     const fakeReq = {
       actor: req.actor,
       headers: {},
       query: {},
       params: {},
+      internalSale: { source: "app", deliveryCharge: delivery, onlineOrderId: order.id, stockAlreadyTaken: Boolean(order.stockHeld) },
       body: {
         pharmacyId: order.pharmacyId,
         customerName: customer.name,
@@ -163,8 +242,8 @@ const createSaleForOrder = (req, order, customer) =>
         subtotal: Number(order.subtotal).toFixed(2),
         discountAmount: "0",
         discountPercentage: "0",
-        grandTotal: Number(order.subtotal).toFixed(2),
-        paidAmount: Number(order.subtotal).toFixed(2),
+        grandTotal: total,
+        paidAmount: total,
         paymentMethod: `Online order ${order.orderNo}`,
         sellerId: req.actor?.type === "pharmacy" ? req.actor.id : undefined,
         items: order.items,
@@ -198,31 +277,66 @@ export const updateOnlineOrderStatus = async (req, res, next) => {
     const reason = String(req.body?.reason || "").trim().slice(0, 300);
     if (target === "cancelled" && !reason) throw ApiError.badRequest("Write why the order is cancelled (the customer will see it).");
 
-    if (target === "confirmed" || target === "completed") await checkStock(order.items);
-
-    let invoice = null;
-    if (target === "completed") {
-      const customer = await pharmacyCustomerFor(order, order.pharmacyId);
-      invoice = await createSaleForOrder(req, order, customer);
-    }
-
     const now = new Date();
-    const [updated] = await db
-      .update(onlineOrders)
-      .set({
-        status: target,
-        cancelReason: target === "cancelled" ? reason : order.cancelReason,
-        invoiceId: invoice?.id || order.invoiceId,
-        invoiceNo: invoice?.invoiceNo || order.invoiceNo,
-        timeline: [
-          ...(order.timeline || []),
-          { status: target, at: now.toISOString(), by: req.actor?.name || "Pharmacy", byType: "pharmacy", ...(reason ? { note: reason } : {}) },
-        ],
-        updatedAt: now,
-      })
-      .where(and(eq(onlineOrders.id, order.id), eq(onlineOrders.status, order.status)))
-      .returning();
-    if (!updated) throw ApiError.conflict("Someone else just changed this order. Refresh and try again.");
+    const step = { status: target, at: now.toISOString(), by: req.actor?.name || "Pharmacy", byType: "pharmacy", ...(reason ? { note: reason } : {}) };
+    const sameStatus = and(eq(onlineOrders.id, order.id), eq(onlineOrders.status, order.status));
+    const conflict = () => ApiError.conflict("Someone else just changed this order. Refresh and try again.");
+
+    let updated;
+    if (target === "confirmed") {
+      // keep the medicines aside for this order now
+      updated = await db.transaction(async (tx) => {
+        await holdStock(tx, order.items);
+        const [row] = await tx
+          .update(onlineOrders)
+          .set({ status: target, stockHeld: true, timeline: [...(order.timeline || []), step], updatedAt: now })
+          .where(sameStatus)
+          .returning();
+        if (!row) throw conflict();
+        return row;
+      });
+    } else if (target === "cancelled") {
+      updated = await db.transaction(async (tx) => {
+        if (order.stockHeld) await releaseStock(tx, order.items);
+        const [row] = await tx
+          .update(onlineOrders)
+          .set({ status: target, stockHeld: false, cancelReason: reason, timeline: [...(order.timeline || []), step], updatedAt: now })
+          .where(sameStatus)
+          .returning();
+        if (!row) throw conflict();
+        return row;
+      });
+    } else if (target === "completed") {
+      if (!order.stockHeld) await checkStock(order.items);
+      // claim the order first so two people can't both make an invoice
+      const [claimed] = await db
+        .update(onlineOrders)
+        .set({ status: target, timeline: [...(order.timeline || []), step], updatedAt: now })
+        .where(sameStatus)
+        .returning();
+      if (!claimed) throw conflict();
+      let invoice;
+      try {
+        const customer = await pharmacyCustomerFor(order, order.pharmacyId);
+        invoice = await createSaleForOrder(req, order, customer);
+      } catch (err) {
+        // undo the claim so the order can be tried again
+        await db.update(onlineOrders).set({ status: order.status, timeline: order.timeline || [], updatedAt: new Date() }).where(eq(onlineOrders.id, order.id));
+        throw err;
+      }
+      [updated] = await db
+        .update(onlineOrders)
+        .set({ invoiceId: invoice?.id || null, invoiceNo: invoice?.invoiceNo || null, updatedAt: new Date() })
+        .where(eq(onlineOrders.id, order.id))
+        .returning();
+    } else {
+      [updated] = await db
+        .update(onlineOrders)
+        .set({ status: target, timeline: [...(order.timeline || []), step], updatedAt: now })
+        .where(sameStatus)
+        .returning();
+      if (!updated) throw conflict();
+    }
 
     notifyCustomer(order.appCustomerId, {
       ...customerMessage(updated, target),
@@ -233,8 +347,12 @@ export const updateOnlineOrderStatus = async (req, res, next) => {
       success: true,
       message:
         target === "completed"
-          ? `Order #${order.orderNo} delivered. Sale ${invoice?.invoiceNo || ""} was created and stock updated.`
-          : `Order #${order.orderNo}: ${ORDER_STATUS[target].label}.`,
+          ? `Order #${order.orderNo} delivered. Sale ${updated.invoiceNo || ""} was added to the sales history.`
+          : target === "confirmed"
+            ? `Order #${order.orderNo} confirmed. Its medicines are kept aside (taken out of stock).`
+            : target === "cancelled" && order.stockHeld
+              ? `Order #${order.orderNo} cancelled. Its medicines went back to stock.`
+              : `Order #${order.orderNo}: ${ORDER_STATUS[target].label}.`,
       data: { ...updated, nextStatuses: nextStatuses(updated.status, updated.fulfillment) },
     });
   } catch (e) {

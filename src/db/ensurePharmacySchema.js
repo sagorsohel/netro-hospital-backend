@@ -244,5 +244,45 @@ export async function ensurePharmacySchema() {
   `);
   await db.execute(sql`CREATE INDEX IF NOT EXISTS push_tokens_owner_idx ON push_tokens (owner_type, owner_id);`);
 
+  // ---- app sales in the accounts: where a sale came from, its delivery charge, and the order it belongs to
+  await db.execute(sql`
+    ALTER TABLE pharmacy_invoices
+      ADD COLUMN IF NOT EXISTS source VARCHAR(20) DEFAULT 'pos',
+      ADD COLUMN IF NOT EXISTS delivery_charge NUMERIC(10,2) DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS online_order_id VARCHAR(64);
+  `);
+  // ---- an app order's medicines are kept aside (taken out of stock) once it is confirmed
+  await db.execute(sql`ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS stock_held BOOLEAN NOT NULL DEFAULT false;`);
+
+  // ---- medicine reminders (set by the main branch, alarms in the customer app)
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS medicine_reminders (
+      id VARCHAR(64) PRIMARY KEY,
+      app_customer_id VARCHAR(64) NOT NULL,
+      pharmacy_id INTEGER NOT NULL,
+      medicine_id VARCHAR(64),
+      medicine_name VARCHAR(255) NOT NULL,
+      generic VARCHAR(255),
+      dose VARCHAR(100),
+      times JSONB NOT NULL DEFAULT '[]'::jsonb,
+      meal VARCHAR(20),
+      note VARCHAR(300),
+      start_date VARCHAR(10) NOT NULL,
+      end_date VARCHAR(10),
+      is_active BOOLEAN NOT NULL DEFAULT true,
+      created_by_id VARCHAR(64),
+      created_by_name VARCHAR(255),
+      created_at TIMESTAMP DEFAULT now(),
+      updated_at TIMESTAMP DEFAULT now()
+    );
+  `);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS medicine_reminders_customer_idx ON medicine_reminders (app_customer_id);`);
+  await db.execute(sql`
+    ALTER TABLE app_customers
+      ADD COLUMN IF NOT EXISTS reminders_version INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS reminders_synced_version INTEGER NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS reminders_synced_until VARCHAR(10);
+  `);
+
   console.log("✅ Pharmacy schema ready!");
 }

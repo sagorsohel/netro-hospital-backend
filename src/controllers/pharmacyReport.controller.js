@@ -18,6 +18,8 @@ const money = (v) => {
   return Number.isFinite(n) ? n : 0;
 };
 const r2 = (n) => Math.round(n * 100) / 100;
+/** a delivered order from the customer app (older ones are known by their payment text) */
+const isAppSale = (inv) => inv.source === "app" || /^online order/i.test(String(inv.paymentMethod || ""));
 const resolvePharmacyId = (req) => Number(req.actor?.pharmacyId || Number(req.query?.pharmacyId) || 1001);
 
 /** Per-medicine totals → rows with average buy / sell price per piece */
@@ -72,6 +74,9 @@ export const getProfitLoss = async (req, res, next) => {
         items: pharmacyInvoices.items,
         sellerId: pharmacyInvoices.sellerId,
         sellerName: pharmacyInvoices.sellerName,
+        source: pharmacyInvoices.source,
+        deliveryCharge: pharmacyInvoices.deliveryCharge,
+        paymentMethod: pharmacyInvoices.paymentMethod,
         createdAt: pharmacyInvoices.createdAt,
       })
       .from(pharmacyInvoices)
@@ -97,7 +102,7 @@ export const getProfitLoss = async (req, res, next) => {
     const periods = new Map();
     const period = (key) => {
       if (!periods.has(key)) {
-        periods.set(key, { date: key, invoices: 0, gross: 0, discount: 0, revenue: 0, cost: 0, expenses: 0, products: new Map(), expenseList: [], sellers: new Map() });
+        periods.set(key, { date: key, invoices: 0, gross: 0, discount: 0, revenue: 0, cost: 0, expenses: 0, appRevenue: 0, appInvoices: 0, delivery: 0, products: new Map(), expenseList: [], sellers: new Map() });
       }
       return periods.get(key);
     };
@@ -128,8 +133,15 @@ export const getProfitLoss = async (req, res, next) => {
       const row = period(periodOf(toLocal(inv.createdAt)));
       const items = Array.isArray(inv.items) ? inv.items : [];
       const revenue = money(inv.grandTotal);
+      const delivery = money(inv.deliveryCharge);
       const lineTotal = items.reduce((a, it) => a + money(it.totalPrice), 0);
-      const share = lineTotal > 0 ? revenue / lineTotal : 0; // bill discount shared across lines by value
+      // bill discount shared across lines by value (delivery charge is not medicine money)
+      const share = lineTotal > 0 ? Math.max(0, revenue - delivery) / lineTotal : 0;
+      if (isAppSale(inv)) {
+        row.appRevenue += revenue;
+        row.appInvoices += 1;
+      }
+      row.delivery += delivery;
 
       for (const it of items) {
         totalLines += 1;
@@ -187,6 +199,10 @@ export const getProfitLoss = async (req, res, next) => {
           gross: r2(p.gross),
           discount: r2(p.discount),
           revenue: r2(p.revenue),
+          appRevenue: r2(p.appRevenue),
+          appInvoices: p.appInvoices,
+          counterRevenue: r2(p.revenue - p.appRevenue),
+          deliveryIncome: r2(p.delivery),
           cost: r2(p.cost),
           grossProfit: r2(grossProfit),
           expenses: r2(p.expenses),
@@ -219,6 +235,10 @@ export const getProfitLoss = async (req, res, next) => {
           gross: r2(sum("gross")),
           discount: r2(sum("discount")),
           revenue: r2(revenue),
+          appRevenue: r2(sum("appRevenue")),
+          appInvoices: sum("appInvoices"),
+          counterRevenue: r2(revenue - sum("appRevenue")),
+          deliveryIncome: r2(sum("deliveryIncome")),
           cost: r2(cost),
           grossProfit: r2(revenue - cost),
           expenses: r2(expenseTotal),
@@ -275,6 +295,8 @@ export const getOverview = async (req, res, next) => {
           items: pharmacyInvoices.items,
           sellerId: pharmacyInvoices.sellerId,
           sellerName: pharmacyInvoices.sellerName,
+          source: pharmacyInvoices.source,
+          deliveryCharge: pharmacyInvoices.deliveryCharge,
           createdAt: pharmacyInvoices.createdAt,
         })
         .from(pharmacyInvoices)
@@ -345,6 +367,12 @@ export const getOverview = async (req, res, next) => {
     let todayRevenue = 0;
     let todayInvoices = 0;
     let todayCost = 0;
+    // counter vs customer-app sales
+    let appRevenue = 0;
+    let appInvoices = 0;
+    let deliveryIncome = 0;
+    let todayApp = 0;
+    let todayAppInvoices = 0;
     const sellers = new Map();
     const products = new Map();
     const months = new Map();
@@ -355,8 +383,10 @@ export const getOverview = async (req, res, next) => {
     for (const inv of invoices) {
       const items = Array.isArray(inv.items) ? inv.items : [];
       const rev = money(inv.grandTotal);
+      const delivery = money(inv.deliveryCharge);
+      const fromApp = isAppSale(inv);
       const lineTotal = items.reduce((a, it) => a + money(it.totalPrice), 0);
-      const share = lineTotal > 0 ? rev / lineTotal : 0;
+      const share = lineTotal > 0 ? Math.max(0, rev - delivery) / lineTotal : 0;
       let invCost = 0;
       for (const it of items) {
         const pieces = piecesOf(it);
@@ -385,10 +415,19 @@ export const getOverview = async (req, res, next) => {
       cost += invCost;
 
       const local = toLocal(inv.createdAt);
+      deliveryIncome += delivery;
+      if (fromApp) {
+        appRevenue += rev;
+        appInvoices += 1;
+      }
       if (local.slice(0, 10) === todayKey) {
         todayRevenue += rev;
         todayCost += invCost;
         todayInvoices += 1;
+        if (fromApp) {
+          todayApp += rev;
+          todayAppInvoices += 1;
+        }
       }
       const m = months.get(local.slice(0, 7)) || { month: local.slice(0, 7), revenue: 0, cost: 0, expenses: 0, invoices: 0 };
       m.revenue += rev;
@@ -502,7 +541,19 @@ export const getOverview = async (req, res, next) => {
           paidToSuppliers: r2(p.paid),
           supplierDue: r2(p.due),
         },
-        today: { sales: r2(todayRevenue), invoices: todayInvoices, grossProfit: r2(todayRevenue - todayCost) },
+        today: {
+          sales: r2(todayRevenue),
+          invoices: todayInvoices,
+          grossProfit: r2(todayRevenue - todayCost),
+          counterSales: r2(todayRevenue - todayApp),
+          counterInvoices: todayInvoices - todayAppInvoices,
+          appSales: r2(todayApp),
+          appInvoices: todayAppInvoices,
+        },
+        channels: {
+          counter: { sales: r2(revenue - appRevenue), invoices: invoices.length - appInvoices },
+          app: { sales: r2(appRevenue), invoices: appInvoices, deliveryIncome: r2(deliveryIncome) },
+        },
         stock: {
           medicines: meds.length,
           pieces: stockPieces,
@@ -543,6 +594,7 @@ export const getOverview = async (req, res, next) => {
             customerName: i.customerName,
             grandTotal: r2(money(i.grandTotal)),
             status: i.status,
+            source: isAppSale(i) ? "app" : "pos",
             sellerName: i.sellerName,
             createdAt: i.createdAt,
           })),

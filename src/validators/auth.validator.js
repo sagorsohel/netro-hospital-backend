@@ -5,8 +5,9 @@ export const USER_ROLES = ["admin", "pharmacist", "doctor", "staff", "manager"];
 
 const email = requiredString("Email").toLowerCase().email("Please provide a valid email address.");
 
+// "email" may hold an email address or a phone number (staff log in with either)
 export const loginSchema = z.object({
-  email,
+  email: requiredString("Email or phone number").toLowerCase(),
   password: z.string({ error: "Password is required." }).min(1, "Password is required."),
 });
 

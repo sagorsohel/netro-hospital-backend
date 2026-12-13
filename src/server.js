@@ -5,11 +5,13 @@ dns.setDefaultResultOrder("ipv4first");
 import "dotenv/config";
 
 import app from "./app.js";
+import { sql } from "drizzle-orm";
 import { db } from "./db/index.js";
 import { users } from "./db/schema.js";
 import { seedDatabase } from "./db/seed.js";
 import { ensureShareholderSchema } from "./db/ensureShareholderSchema.js";
 import { ensurePharmacySchema } from "./db/ensurePharmacySchema.js";
+import { ensureHospitalAccessSchema } from "./db/ensureHospitalAccessSchema.js";
 import { startReminderPushes } from "./utils/reminders.js";
 
 const PORT = process.env.PORT || 5000;
@@ -18,6 +20,13 @@ const PORT = process.env.PORT || 5000;
 app.listen(PORT, async () => {
   console.log(`🏥 Netro Hospital Server running on port ${PORT}`);
   console.log(`👉 http://localhost:${PORT}`);
+
+  // users.permissions column first (login and seeding read it)
+  try {
+    await db.execute(sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS permissions JSONB;`);
+  } catch {
+    // brand-new database: the seeder creates the tables, the step below adds the column
+  }
 
   try {
     const existingUsers = await db.select({ count: users.id }).from(users);
@@ -28,6 +37,13 @@ app.listen(PORT, async () => {
     }
   } catch (err) {
     console.warn("⚠️ Database ping warning:", err.message);
+  }
+
+  // Hospital page permissions + super admin (safe: never deletes data)
+  try {
+    await ensureHospitalAccessSchema();
+  } catch (err) {
+    console.warn("⚠️ Hospital permissions update failed:", err.message);
   }
 
   // Keep the shareholder tables/columns up to date (safe: never deletes data)

@@ -1,4 +1,5 @@
 import jwt from "jsonwebtoken";
+import { effectiveHospitalPermissions } from "./hospitalAccess.js";
 import { eq } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { users, pharmacies, pharmacyUsers } from "../db/schema.js";
@@ -58,15 +59,18 @@ const loadPharmacyActor = async (decoded) => {
 // Hospital admins get full access to every pharmacy
 const loadAdminActor = async (decoded) => {
   const [user] = await db
-    .select({ id: users.id, name: users.name, email: users.email, role: users.role, isActive: users.isActive })
+    .select({ id: users.id, name: users.name, email: users.email, role: users.role, isActive: users.isActive, permissions: users.permissions })
     .from(users)
     .where(eq(users.id, decoded.id));
 
   if (!user) throw ApiError.unauthorized("User associated with this token no longer exists.");
   if (!user.isActive) throw ApiError.forbidden("Account has been deactivated. Please contact administrator.");
-  if (user.role !== "admin") throw ApiError.forbidden("Only hospital admins or pharmacy users can access pharmacy resources.");
+  // hospital super admin / admin, or a hospital user given the "Pharmacies" page
+  if (!effectiveHospitalPermissions(user).includes("pharmacies")) {
+    throw ApiError.forbidden("Only hospital admins or pharmacy users can access pharmacy resources.");
+  }
 
-  return { type: "admin", ...user };
+  return { type: "admin", ...user, hospitalRole: user.role, role: "admin" };
 };
 
 /**

@@ -16,7 +16,9 @@ export const users = pgTable("users", {
   name: varchar("name", { length: 255 }).notNull(),
   email: varchar("email", { length: 255 }).notNull().unique(),
   password: varchar("password", { length: 255 }).notNull(),
-  role: varchar("role", { length: 50 }).notNull().default("staff"), // 'admin', 'pharmacist', 'doctor', 'staff'
+  role: varchar("role", { length: 50 }).notNull().default("staff"), // 'super_admin', 'admin', 'custom', older: 'receptionist', 'doctor', …
+  // pages this user may open (hospital management system); null = what their role always had
+  permissions: jsonb("permissions"),
   branchName: varchar("branch_name", { length: 255 }).default("Main Hospital"),
   avatar: varchar("avatar", { length: 500 }),
   phone: varchar("phone", { length: 50 }),

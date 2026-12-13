@@ -2,6 +2,7 @@ import jwt from "jsonwebtoken";
 import { db } from "../db/index.js";
 import { users } from "../db/schema.js";
 import { eq } from "drizzle-orm";
+import { effectiveHospitalPermissions, hasModulePermission, hospitalAccessError, isFullAccess } from "./hospitalAccess.js";
 
 // Shareholder logins are view-only: they may read hospital expenses & equipment,
 // their own profile, and change their own password. Everything else is blocked here,
@@ -62,6 +63,7 @@ export const verifyToken = async (req, res, next) => {
         phone: users.phone,
         avatar: users.avatar,
         isActive: users.isActive,
+        permissions: users.permissions,
       })
       .from(users)
       .where(eq(users.id, decoded.id));
@@ -87,7 +89,13 @@ export const verifyToken = async (req, res, next) => {
       });
     }
 
-    req.user = user;
+    // page permissions: a user may only change (and for private pages, see) what they were given
+    const denied = hospitalAccessError(req, user);
+    if (denied) {
+      return res.status(403).json({ success: false, message: denied });
+    }
+
+    req.user = { ...user, permissions: effectiveHospitalPermissions(user), customPermissions: user.permissions ?? null };
     next();
   } catch (error) {
     if (error.name === "TokenExpiredError") {
@@ -112,6 +120,12 @@ export const requireRoles = (...allowedRoles) => {
         success: false,
         message: "Unauthorized request.",
       });
+    }
+
+    // super admin / admin, or a user who was given this page's permission, passes the old "admin" checks
+    const adminRoute = allowedRoles.includes("admin") || allowedRoles.includes("super_admin");
+    if (adminRoute && (isFullAccess(req.user) || hasModulePermission(req, req.user))) {
+      return next();
     }
 
     if (!allowedRoles.includes(req.user.role)) {

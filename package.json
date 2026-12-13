@@ -9,8 +9,8 @@
     "dev": "nodemon src/server.js",
     "db:push": "drizzle-kit push",
     "db:studio": "drizzle-kit studio",
-    "db:seed": "node src/db/seed.js",
-    "test:api": "node src/test-api.js"
+    "test:api": "node src/test-api.js",
+    "db:reset": "node src/scripts/resetDatabase.js"
   },
   "keywords": [
     "express",

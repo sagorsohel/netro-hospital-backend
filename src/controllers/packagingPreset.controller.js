@@ -19,81 +19,6 @@ const resolvePharmacyId = (req) => {
   return Number(pId);
 };
 
-const DEFAULT_PRESETS = [
-  {
-    name: "Tablet Standard (10×10×10 = 1,000 Tabs)",
-    packingType: "Tablet",
-    cartonUnit: "Carton",
-    mainPackaging: "Box",
-    subPackaging: "Strip",
-    smallestUnit: "Tablet",
-    boxesPerCarton: 10,
-    quantityPerBox: 10,
-    quantityPerStrip: 10,
-    isDefault: true,
-  },
-  {
-    name: "Tablet Extended (5×10×14 = 700 Tabs)",
-    packingType: "Tablet",
-    cartonUnit: "Carton",
-    mainPackaging: "Box",
-    subPackaging: "Strip",
-    smallestUnit: "Tablet",
-    boxesPerCarton: 5,
-    quantityPerBox: 10,
-    quantityPerStrip: 14,
-    isDefault: false,
-  },
-  {
-    name: "Capsule Pack (10×10×10 = 1,000 Caps)",
-    packingType: "Capsule",
-    cartonUnit: "Carton",
-    mainPackaging: "Box",
-    subPackaging: "Strip",
-    smallestUnit: "Capsule",
-    boxesPerCarton: 10,
-    quantityPerBox: 10,
-    quantityPerStrip: 10,
-    isDefault: false,
-  },
-  {
-    name: "Syrup Bottle Carton (24 Bottles)",
-    packingType: "Syrup",
-    cartonUnit: "Carton",
-    mainPackaging: "Pack",
-    subPackaging: "Bottle",
-    smallestUnit: "Bottle",
-    boxesPerCarton: 24,
-    quantityPerBox: 1,
-    quantityPerStrip: 1,
-    isDefault: false,
-  },
-  {
-    name: "Eye / Ear Drops Carton (12×10 = 120 Vials)",
-    packingType: "Eye Drops",
-    cartonUnit: "Carton",
-    mainPackaging: "Box",
-    subPackaging: "Vial",
-    smallestUnit: "Drops",
-    boxesPerCarton: 12,
-    quantityPerBox: 10,
-    quantityPerStrip: 1,
-    isDefault: false,
-  },
-  {
-    name: "Ointment / Cream Carton (12×10 = 120 Tubes)",
-    packingType: "Ointment",
-    cartonUnit: "Carton",
-    mainPackaging: "Box",
-    subPackaging: "Tube",
-    smallestUnit: "Tube",
-    boxesPerCarton: 12,
-    quantityPerBox: 10,
-    quantityPerStrip: 1,
-    isDefault: false,
-  },
-];
-
 /**
  * @desc Get packaging presets / packing systems for a pharmacy outlet (paginated)
  * @route GET /api/v1/pharmacy-packaging-presets
@@ -103,21 +28,6 @@ export const getPackagingPresets = async (req, res, next) => {
     const pharmacyId = resolvePharmacyId(req);
     const { page, limit, offset } = getPagination(req.query, 50);
     const { search, type } = req.query;
-
-    // Seed defaults once if pharmacy has 0 presets total
-    const [{ existingCount }] = await db
-      .select({ existingCount: sql`count(*)`.mapWith(Number) })
-      .from(pharmacyPackagingPresets)
-      .where(eq(pharmacyPackagingPresets.pharmacyId, pharmacyId));
-
-    if (existingCount === 0 && !search && !type) {
-      const toInsert = DEFAULT_PRESETS.map((p) => ({
-        id: generateId("pkg"),
-        pharmacyId,
-        ...p,
-      }));
-      await db.insert(pharmacyPackagingPresets).values(toInsert);
-    }
 
     const conditions = [eq(pharmacyPackagingPresets.pharmacyId, pharmacyId)];
 

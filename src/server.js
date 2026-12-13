@@ -7,8 +7,6 @@ import "dotenv/config";
 import app from "./app.js";
 import { sql } from "drizzle-orm";
 import { db } from "./db/index.js";
-import { users } from "./db/schema.js";
-import { seedDatabase } from "./db/seed.js";
 import { ensureShareholderSchema } from "./db/ensureShareholderSchema.js";
 import { ensurePharmacySchema } from "./db/ensurePharmacySchema.js";
 import { ensureHospitalAccessSchema } from "./db/ensureHospitalAccessSchema.js";
@@ -21,20 +19,17 @@ app.listen(PORT, async () => {
   console.log(`🏥 Netro Hospital Server running on port ${PORT}`);
   console.log(`👉 http://localhost:${PORT}`);
 
-  // users.permissions column first (login and seeding read it)
+  // users.permissions column first (login reads it)
   try {
     await db.execute(sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS permissions JSONB;`);
   } catch {
-    // brand-new database: the seeder creates the tables, the step below adds the column
+    // tables not created yet (run "npm run db:push"); the step below reports it
   }
 
+  // No sample/demo data is ever added. The first login is made with "npm run db:reset".
   try {
-    const existingUsers = await db.select({ count: users.id }).from(users);
+    await db.execute(sql`SELECT 1`);
     console.log(`⚡ Connected to Neon PostgreSQL via Drizzle ORM!`);
-    if (existingUsers.length === 0) {
-      console.log("🌱 Database is empty. Running initial seeder...");
-      await seedDatabase();
-    }
   } catch (err) {
     console.warn("⚠️ Database ping warning:", err.message);
   }

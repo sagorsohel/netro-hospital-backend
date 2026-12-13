@@ -6,6 +6,7 @@ import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions, getQueryString } from "../utils/query.js";
 import { ApiError } from "../utils/ApiError.js";
 import { dateRangeConditions } from "../utils/dateRange.js";
+import { findOrCreatePatient } from "../utils/patientProfile.js";
 
 /**
  * Generate unique Admission Number e.g. ADM-2026-0003
@@ -24,25 +25,6 @@ async function generateUniqueAdmissionNo() {
 
   if (!existing) return candidate;
   return `ADM-${currentYear}-${Math.floor(1000 + Math.random() * 9000)}`;
-}
-
-/**
- * Generate unique Patient ID e.g. PAT-2026-0005
- */
-async function generateUniquePatientId() {
-  const currentYear = new Date().getFullYear();
-  const [countRes] = await db.select({ count: sql`count(*)` }).from(patients);
-  const nextNum = Number(countRes?.count || 0) + 1;
-  const candidate = `PAT-${currentYear}-${String(nextNum).padStart(4, "0")}`;
-
-  const [existing] = await db
-    .select({ id: patients.id })
-    .from(patients)
-    .where(eq(patients.patientId, candidate))
-    .limit(1);
-
-  if (!existing) return candidate;
-  return `PAT-${currentYear}-${Math.floor(1000 + Math.random() * 9000)}`;
 }
 
 /**
@@ -194,61 +176,18 @@ export const createAdmission = async (req, res, next) => {
     let patientRecord = null;
 
     // 1. Check if registering as a new patient or linking existing
-    const isNewPatient = body.isNewPatient === true || !body.patientId;
-
-    if (isNewPatient) {
-      // Auto-create permanent digital patient profile!
-      const generatedPatientId = await generateUniquePatientId();
-      const internalPatientId = generateId("pat");
-
-      const newPatientData = {
-        id: internalPatientId,
-        patientId: generatedPatientId,
-        name: (body.patientName || body.name || "Unknown Patient").trim(),
-        age: body.patientAge ? Number(body.patientAge) : (body.age ? Number(body.age) : null),
-        dob: body.dob || null,
-        gender: body.patientGender || body.gender || "Other",
-        phone: (body.patientPhone || body.phone || "").trim(),
-        email: body.patientEmail || body.email || null,
-        bloodGroup: body.patientBloodGroup || body.bloodGroup || null,
-        address: body.patientAddress || body.address || null,
-        guardianName: body.guardianName || null,
-        guardianPhone: body.guardianPhone || null,
-        guardianRelation: body.guardianRelation || null,
-        emergencyContact: body.emergencyContact || null,
-        maritalStatus: body.maritalStatus || "Single",
-        occupation: body.occupation || null,
-        allergies: body.allergies || null,
-        status: "Admitted",
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-
-      const [createdPatient] = await db
-        .insert(patients)
-        .values(newPatientData)
-        .returning();
-      patientRecord = createdPatient;
-    } else {
-      // Existing patient lookup
-      const [existingPatient] = await db
-        .select()
-        .from(patients)
-        .where(or(eq(patients.id, body.patientId), eq(patients.patientId, body.patientId)))
-        .limit(1);
-
-      if (!existingPatient) {
-        throw ApiError.notFound(`Existing patient "${body.patientId}" not found`);
-      }
-
-      // Update patient status to Admitted
+    // New customer -> saved to the patient profile list (same phone + name reuses the old profile)
+    const { patient: admittedPatient } = await findOrCreatePatient(
+      body.isNewPatient === true ? { ...body, patientId: undefined } : body,
+      { status: "Admitted" }
+    );
+    if (admittedPatient.status !== "Admitted") {
       await db
         .update(patients)
         .set({ status: "Admitted", updatedAt: new Date() })
-        .where(eq(patients.id, existingPatient.id));
-
-      patientRecord = existingPatient;
+        .where(eq(patients.id, admittedPatient.id));
     }
+    patientRecord = { ...admittedPatient, status: "Admitted" };
 
     // 2. Room & Bed Allocation
     let roomDetails = null;

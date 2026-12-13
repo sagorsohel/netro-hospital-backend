@@ -13,6 +13,8 @@ const appointmentFields = {
   patientPhone: optionalString(50),
   patientAge: optionalPositiveInt("Patient age"),
   patientGender: optionalString(20),
+  patientAddress: optionalString(500),
+  serialContact: optionalString(50),
   doctorId: requiredString("Doctor ID"),
   doctorName: requiredString("Doctor name"),
   department: optionalString(255),

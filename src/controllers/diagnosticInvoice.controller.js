@@ -6,6 +6,7 @@ import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions, getQueryString } from "../utils/query.js";
 import { ApiError } from "../utils/ApiError.js";
 import { dateRangeConditions } from "../utils/dateRange.js";
+import { findOrCreatePatient } from "../utils/patientProfile.js";
 
 /**
  * Generate unique Lab Invoice Number e.g. LAB-2026-0004
@@ -24,25 +25,6 @@ async function generateUniqueLabInvoiceNo() {
 
   if (!existing) return candidate;
   return `LAB-${currentYear}-${Math.floor(1000 + Math.random() * 9000)}`;
-}
-
-/**
- * Generate unique Patient ID e.g. PAT-2026-0007
- */
-async function generateUniquePatientId() {
-  const currentYear = new Date().getFullYear();
-  const [countRes] = await db.select({ count: sql`count(*)` }).from(patients);
-  const nextNum = Number(countRes?.count || 0) + 1;
-  const candidate = `PAT-${currentYear}-${String(nextNum).padStart(4, "0")}`;
-
-  const [existing] = await db
-    .select({ id: patients.id })
-    .from(patients)
-    .where(eq(patients.patientId, candidate))
-    .limit(1);
-
-  if (!existing) return candidate;
-  return `PAT-${currentYear}-${Math.floor(1000 + Math.random() * 9000)}`;
 }
 
 async function validateDiscountRules(body) {
@@ -98,54 +80,10 @@ export const createDiagnosticInvoice = async (req, res, next) => {
     await validateDiscountRules(body);
 
     // 1. Patient Intake (Existing vs New Patient Auto-Registration)
-    const isNewPatient = body.isNewPatient === true || !body.patientId;
-
-    if (isNewPatient) {
-      // Auto-create permanent digital patient profile!
-      const generatedPatientId = await generateUniquePatientId();
-      const internalPatientId = generateId("pat");
-
-      const newPatientData = {
-        id: internalPatientId,
-        patientId: generatedPatientId,
-        name: (body.patientName || body.name || "Unknown Patient").trim(),
-        age: body.patientAge ? Number(body.patientAge) : (body.age ? Number(body.age) : null),
-        dob: body.dob || null,
-        gender: body.patientGender || body.gender || "Other",
-        phone: (body.patientPhone || body.phone || "").trim(),
-        email: body.patientEmail || body.email || null,
-        bloodGroup: body.patientBloodGroup || body.bloodGroup || null,
-        address: body.patientAddress || body.address || null,
-        guardianName: body.guardianName || null,
-        guardianPhone: body.guardianPhone || null,
-        guardianRelation: body.guardianRelation || null,
-        emergencyContact: body.emergencyContact || null,
-        maritalStatus: body.maritalStatus || "Single",
-        occupation: body.occupation || null,
-        allergies: body.allergies || null,
-        status: "Active",
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-
-      const [createdPatient] = await db
-        .insert(patients)
-        .values(newPatientData)
-        .returning();
-      patientRecord = createdPatient;
-    } else {
-      // Lookup existing patient
-      const [existingPatient] = await db
-        .select()
-        .from(patients)
-        .where(or(eq(patients.id, body.patientId), eq(patients.patientId, body.patientId)))
-        .limit(1);
-
-      if (!existingPatient) {
-        throw ApiError.notFound(`Patient "${body.patientId}" not found`);
-      }
-      patientRecord = existingPatient;
-    }
+    // New customer -> saved to the patient profile list (same phone + name reuses the old profile)
+    ({ patient: patientRecord } = await findOrCreatePatient(
+      body.isNewPatient === true ? { ...body, patientId: undefined } : body
+    ));
 
     // 2. Doctor Lookup (if provided)
     let doctorName = body.doctorName || "Dr. Medical Officer";

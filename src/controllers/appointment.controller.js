@@ -4,6 +4,16 @@ import { eq, ne, ilike, or, and, desc, asc, sql } from "drizzle-orm";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions, getQueryString } from "../utils/query.js";
 import { generateId } from "../utils/generateId.js";
+import { findOrCreatePatient } from "../utils/patientProfile.js";
+
+/** Estimated time: 5:00 PM start + 15 minutes per patient */
+const estimateTime = (serialNumber) => {
+  const totalMinutes = (Math.max(1, Number(serialNumber) || 1) - 1) * 15;
+  const hour24 = 17 + Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  const hour12 = hour24 > 12 ? hour24 - 12 : hour24;
+  return `${String(hour12).padStart(2, "0")}:${String(mins).padStart(2, "0")} ${hour24 >= 12 ? "PM" : "AM"}`;
+};
 
 /**
  * @desc Get all appointments / doctor serials with search & filters
@@ -12,7 +22,10 @@ import { generateId } from "../utils/generateId.js";
  */
 export const getAppointments = async (req, res, next) => {
   try {
-    const { page, limit, offset } = getPagination(req.query, 50);
+    // a busy day can have more than 100 serials, so this list allows up to 500 per page
+    const { page } = getPagination(req.query, 50);
+    const limit = Math.max(1, Math.min(500, parseInt(req.query.limit) || 50));
+    const offset = (page - 1) * limit;
     const search = getQueryString(req.query, "search");
     const doctorId = getQueryString(req.query, "doctorId");
     const date = getQueryString(req.query, "date");
@@ -29,6 +42,7 @@ export const getAppointments = async (req, res, next) => {
           ilike(appointments.tokenNo, `%${search}%`),
           ilike(appointments.doctorName, `%${search}%`),
           ilike(appointments.roomNumber, `%${search}%`),
+          ilike(appointments.patientId, `%${search}%`),
           sql`CAST(${appointments.serialNumber} AS TEXT) = ${search}`
         )
       );
@@ -183,15 +197,17 @@ export const createAppointment = async (req, res, next) => {
       assignedSerial = maxNum + 1;
     }
 
+    // The customer is always saved in the patient profile list (existing one is reused)
+    const { patient } = await findOrCreatePatient(payload);
+
     // Rule: one patient can be booked with only ONE doctor per day (cancelled serials don't count)
     const phoneDigits = (payload.patientPhone || "").replace(/[^0-9]/g, "").slice(-11);
-    const patientMatch = [];
-    if (payload.patientId) patientMatch.push(eq(appointments.patientId, payload.patientId));
+    const patientMatch = [eq(appointments.patientId, patient.id)];
     if (phoneDigits) {
       patientMatch.push(
         and(
           ilike(appointments.patientPhone, `%${phoneDigits}`),
-          sql`LOWER(TRIM(${appointments.patientName})) = ${payload.patientName.trim().toLowerCase()}`
+          sql`LOWER(TRIM(${appointments.patientName})) = ${patient.name.trim().toLowerCase()}`
         )
       );
     }
@@ -208,6 +224,13 @@ export const createAppointment = async (req, res, next) => {
         )
         .limit(1);
 
+      if (existing && existing.doctorId === payload.doctorId) {
+        return res.status(409).json({
+          success: false,
+          message: `${existing.patientName} already has Serial #${existing.serialNumber} with ${existing.doctorName} on ${appointmentDate} (Token ${existing.tokenNo}).`,
+          data: existing,
+        });
+      }
       if (existing) {
         return res.status(409).json({
           success: false,
@@ -234,17 +257,19 @@ export const createAppointment = async (req, res, next) => {
       id,
       tokenNo,
       serialNumber: assignedSerial,
-      patientId: payload.patientId || null,
-      patientName: payload.patientName,
-      patientPhone: payload.patientPhone || null,
-      patientAge: payload.patientAge ? parseInt(payload.patientAge) : null,
-      patientGender: payload.patientGender || "Male",
+      patientId: patient.id,
+      patientName: patient.name,
+      patientPhone: payload.patientPhone || patient.phone || null,
+      patientAge: payload.patientAge ? parseInt(payload.patientAge) : patient.age || null,
+      patientGender: payload.patientGender || patient.gender || "Male",
+      patientAddress: payload.patientAddress || patient.address || null,
+      serialContact: payload.serialContact || null,
       doctorId: payload.doctorId,
       doctorName: payload.doctorName,
       department: payload.department || null,
       roomNumber: payload.roomNumber || null,
       date: appointmentDate,
-      time: payload.time || "05:00 PM",
+      time: payload.time || estimateTime(assignedSerial),
       status: payload.status || "Waiting",
       type: payload.type || "First Visit",
       fee: payload.fee !== undefined ? String(payload.fee) : "1000.00",
@@ -280,6 +305,24 @@ export const updateAppointmentStatus = async (req, res, next) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
+
+    // Only one patient can be "In Consultation" per doctor per day: the previous one is completed
+    if (status === "In Consultation") {
+      const [current] = await db.select().from(appointments).where(eq(appointments.id, id)).limit(1);
+      if (current) {
+        await db
+          .update(appointments)
+          .set({ status: "Completed", updatedAt: new Date() })
+          .where(
+            and(
+              eq(appointments.doctorId, current.doctorId),
+              eq(appointments.date, current.date),
+              eq(appointments.status, "In Consultation"),
+              ne(appointments.id, id)
+            )
+          );
+      }
+    }
 
     const [updated] = await db
       .update(appointments)

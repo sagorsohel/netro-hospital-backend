@@ -90,6 +90,8 @@ export const appointments = pgTable("appointments", {
   patientPhone: varchar("patient_phone", { length: 50 }),
   patientAge: integer("patient_age"),
   patientGender: varchar("patient_gender", { length: 20 }),
+  patientAddress: varchar("patient_address", { length: 500 }),
+  serialContact: varchar("serial_contact", { length: 50 }),
   doctorId: varchar("doctor_id", { length: 64 }),
   doctorName: varchar("doctor_name", { length: 255 }).notNull(),
   department: varchar("department", { length: 255 }),

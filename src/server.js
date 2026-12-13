@@ -10,6 +10,7 @@ import { db } from "./db/index.js";
 import { ensureShareholderSchema } from "./db/ensureShareholderSchema.js";
 import { ensurePharmacySchema } from "./db/ensurePharmacySchema.js";
 import { ensureHospitalAccessSchema } from "./db/ensureHospitalAccessSchema.js";
+import { ensurePatientLinks } from "./db/ensurePatientLinks.js";
 import { startReminderPushes } from "./utils/reminders.js";
 
 const PORT = process.env.PORT || 5000;
@@ -39,6 +40,13 @@ app.listen(PORT, async () => {
     await ensureHospitalAccessSchema();
   } catch (err) {
     console.warn("⚠️ Hospital permissions update failed:", err.message);
+  }
+
+  // Serial customers -> patient profile list (safe: never deletes data)
+  try {
+    await ensurePatientLinks();
+  } catch (err) {
+    console.warn("⚠️ Patient profile linking failed:", err.message);
   }
 
   // Keep the shareholder tables/columns up to date (safe: never deletes data)

@@ -5,25 +5,7 @@ import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions, getQueryString } from "../utils/query.js";
 import { ApiError } from "../utils/ApiError.js";
-
-/**
- * Generate unique Patient ID e.g. PAT-2026-0005
- */
-async function generateUniquePatientId() {
-  const currentYear = new Date().getFullYear();
-  const [countRes] = await db.select({ count: sql`count(*)` }).from(patients);
-  const nextNum = Number(countRes?.count || 0) + 1;
-  const candidate = `PAT-${currentYear}-${String(nextNum).padStart(4, "0")}`;
-
-  const [existing] = await db
-    .select({ id: patients.id })
-    .from(patients)
-    .where(eq(patients.patientId, candidate))
-    .limit(1);
-
-  if (!existing) return candidate;
-  return `PAT-${currentYear}-${Math.floor(1000 + Math.random() * 9000)}`;
-}
+import { generateUniquePatientId } from "../utils/patientProfile.js";
 
 /**
  * @desc Get all patients with search, filtering & pagination
@@ -141,10 +123,7 @@ export const getPatientById = async (req, res, next) => {
       .select()
       .from(appointments)
       .where(
-        or(
-          eq(appointments.patientId, patient.id),
-          ilike(appointments.patientName, patient.name)
-        )
+        or(eq(appointments.patientId, patient.id), eq(appointments.patientId, patient.patientId))
       )
       .orderBy(desc(appointments.createdAt));
 

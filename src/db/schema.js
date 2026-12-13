@@ -961,3 +961,24 @@ export const medicineReminders = pgTable("medicine_reminders", {
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
 });
+
+// Staff cash handover: the money a staff member took on a day (sales + due collected) given to the owner.
+// One row per pharmacy + staff + day. Only the owner (or a hospital admin) records it.
+export const staffCashHandovers = pgTable(
+  "staff_cash_handovers",
+  {
+    id: varchar("id", { length: 64 }).primaryKey(),
+    pharmacyId: integer("pharmacy_id").notNull(),
+    sellerId: varchar("seller_id", { length: 64 }).notNull(), // "none" = sales with no seller recorded
+    sellerName: varchar("seller_name", { length: 255 }),
+    saleDate: varchar("sale_date", { length: 10 }).notNull(), // YYYY-MM-DD (Dhaka)
+    amount: numeric("amount", { precision: 12, scale: 2 }).notNull().default("0"),
+    expectedAmount: numeric("expected_amount", { precision: 12, scale: 2 }),
+    note: varchar("note", { length: 300 }),
+    receivedById: varchar("received_by_id", { length: 64 }),
+    receivedByName: varchar("received_by_name", { length: 255 }),
+    receivedAt: timestamp("received_at").defaultNow(),
+    updatedAt: timestamp("updated_at").defaultNow(),
+  },
+  (table) => [uniqueIndex("staff_cash_handovers_day_idx").on(table.pharmacyId, table.sellerId, table.saleDate)]
+);

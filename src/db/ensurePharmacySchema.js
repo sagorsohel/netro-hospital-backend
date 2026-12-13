@@ -284,5 +284,24 @@ export async function ensurePharmacySchema() {
       ADD COLUMN IF NOT EXISTS reminders_synced_until VARCHAR(10);
   `);
 
+  // ---- staff cash handover: did a staff member give the day's sale money to the owner?
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS staff_cash_handovers (
+      id VARCHAR(64) PRIMARY KEY,
+      pharmacy_id INTEGER NOT NULL,
+      seller_id VARCHAR(64) NOT NULL,
+      seller_name VARCHAR(255),
+      sale_date VARCHAR(10) NOT NULL,
+      amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+      expected_amount NUMERIC(12,2),
+      note VARCHAR(300),
+      received_by_id VARCHAR(64),
+      received_by_name VARCHAR(255),
+      received_at TIMESTAMP DEFAULT now(),
+      updated_at TIMESTAMP DEFAULT now()
+    );
+  `);
+  await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS staff_cash_handovers_day_idx ON staff_cash_handovers (pharmacy_id, seller_id, sale_date);`);
+
   console.log("✅ Pharmacy schema ready!");
 }

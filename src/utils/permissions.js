@@ -22,6 +22,7 @@ export const PHARMACY_PERMISSIONS = [
   "suppliers",
   "product_settings",
   "online_orders",
+  "staff_sales",
 ];
 
 /** Clean a permissions value from a request: array of known keys, or null (= full access) */

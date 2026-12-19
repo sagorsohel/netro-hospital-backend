@@ -1,5 +1,16 @@
 import { Router } from "express";
-import { getShopInfo, getShopMedicines, getShopCategories, createOrder, getMyOrders, getMyOrder, cancelMyOrder } from "../controllers/shop.controller.js";
+import {
+  getShopInfo,
+  getShopMedicines,
+  getShopCategories,
+  createOrder,
+  getMyOrders,
+  getMyOrder,
+  cancelMyOrder,
+  getDeliveryQuote,
+  geoSearch,
+  geoReverse,
+} from "../controllers/shop.controller.js";
 import { verifyCustomerToken } from "../middleware/customerAuth.js";
 import { getMyReminders, markRemindersSynced } from "../controllers/medicineReminder.controller.js";
 import { singleFileFromFields } from "../middleware/upload.js";
@@ -12,6 +23,10 @@ router.use(verifyCustomerToken);
 router.get("/info", getShopInfo);
 router.get("/medicines", getShopMedicines);
 router.get("/categories", getShopCategories);
+// delivery location on the map + distance-based charge
+router.post("/delivery-quote", getDeliveryQuote);
+router.get("/geo/search", geoSearch);
+router.get("/geo/reverse", geoReverse);
 router.get("/orders", getMyOrders);
 router.post("/orders", createOrder);
 router.get("/orders/:id", getMyOrder);

@@ -633,6 +633,16 @@ export const pharmacies = pgTable("pharmacies", {
   deliveryEnabled: boolean("delivery_enabled").notNull().default(true),
   pickupEnabled: boolean("pickup_enabled").notNull().default(true),
   deliveryCharge: numeric("delivery_charge", { precision: 10, scale: 2 }).notNull().default("0"),
+  // distance-based delivery charge (set by the hospital admin): flat = deliveryCharge above, per_km = the fields below
+  latitude: numeric("latitude", { precision: 10, scale: 7 }),
+  longitude: numeric("longitude", { precision: 10, scale: 7 }),
+  deliveryPricingMode: varchar("delivery_pricing_mode", { length: 10 }).notNull().default("flat"),
+  deliveryBaseCharge: numeric("delivery_base_charge", { precision: 10, scale: 2 }).notNull().default("0"),
+  deliveryBaseKm: numeric("delivery_base_km", { precision: 6, scale: 2 }).notNull().default("0"),
+  deliveryPerKmRate: numeric("delivery_per_km_rate", { precision: 10, scale: 2 }).notNull().default("0"),
+  deliveryMinCharge: numeric("delivery_min_charge", { precision: 10, scale: 2 }).notNull().default("0"),
+  deliveryMaxKm: numeric("delivery_max_km", { precision: 6, scale: 2 }),
+  deliveryRoadFactor: numeric("delivery_road_factor", { precision: 4, scale: 2 }).notNull().default("1.30"),
   createdBy: varchar("created_by", { length: 64 }), // hospital admin user id
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
@@ -893,6 +903,9 @@ export const appCustomers = pgTable("app_customers", {
   memberCode: varchar("member_code", { length: 64 }).notNull(),
   password: varchar("password", { length: 255 }),
   address: varchar("address", { length: 500 }),
+  // last delivery location the customer picked on the map
+  latitude: numeric("latitude", { precision: 10, scale: 7 }),
+  longitude: numeric("longitude", { precision: 10, scale: 7 }),
   pharmacyId: integer("pharmacy_id"),
   pharmacyCustomerId: varchar("pharmacy_customer_id", { length: 64 }),
   isActive: boolean("is_active").notNull().default(true),
@@ -929,9 +942,34 @@ export const onlineOrders = pgTable("online_orders", {
   cancelReason: varchar("cancel_reason", { length: 300 }),
   // true once confirmed: the medicines were taken out of stock for this order
   stockHeld: boolean("stock_held").notNull().default(false),
+  // delivery location + distance, and the rate used (kept so a later rate change doesn't touch old bills)
+  deliveryLat: numeric("delivery_lat", { precision: 10, scale: 7 }),
+  deliveryLng: numeric("delivery_lng", { precision: 10, scale: 7 }),
+  distanceKm: numeric("distance_km", { precision: 8, scale: 2 }),
+  deliveryRateSnapshot: jsonb("delivery_rate_snapshot"),
+  // the staff member who confirmed the order first
+  confirmedById: varchar("confirmed_by_id", { length: 64 }),
+  confirmedByName: varchar("confirmed_by_name", { length: 255 }),
+  confirmedByType: varchar("confirmed_by_type", { length: 20 }),
+  confirmedAt: timestamp("confirmed_at"),
   timeline: jsonb("timeline").notNull().default([]),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// Who did what to an online order (confirm, pack, send, deliver, cancel) — for staff history/reports
+export const onlineOrderEvents = pgTable("online_order_events", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  orderId: varchar("order_id", { length: 64 }).notNull(),
+  orderNo: varchar("order_no", { length: 40 }),
+  pharmacyId: integer("pharmacy_id"),
+  action: varchar("action", { length: 30 }).notNull(),
+  actorType: varchar("actor_type", { length: 20 }).notNull(), // pharmacy_user | admin | customer
+  actorId: varchar("actor_id", { length: 64 }),
+  actorName: varchar("actor_name", { length: 255 }),
+  note: varchar("note", { length: 300 }),
+  minutesSinceOrder: integer("minutes_since_order"),
+  createdAt: timestamp("created_at").defaultNow(),
 });
 
 // Expo push tokens of logged-in phones (customer / pharmacy_user / hospital_user)

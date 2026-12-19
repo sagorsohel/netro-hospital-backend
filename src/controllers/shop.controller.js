@@ -1,11 +1,14 @@
 import { and, asc, desc, eq, gt, gte, ilike, inArray, or, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
-import { medicines, onlineOrders, pharmacies } from "../db/schema.js";
+import { medicines, onlineOrders, pharmacies, appCustomers } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
-import { notifyPharmacyStaff } from "../utils/push.js";
+import { notifyPharmacyStaff, NEW_ORDER_PUSH } from "../utils/push.js";
+import { quoteDelivery, pricingFrom } from "../utils/deliveryPricing.js";
+import { reverseGeocode, searchPlaces, validPoint } from "../utils/geo.js";
+import { logOrderEvent } from "../utils/orderEvents.js";
 import { ACTIVE_STATUSES } from "../utils/orderFlow.js";
 
 /**
@@ -36,6 +39,15 @@ export const getMainBranch = async () => {
       deliveryEnabled: pharmacies.deliveryEnabled,
       pickupEnabled: pharmacies.pickupEnabled,
       deliveryCharge: pharmacies.deliveryCharge,
+      latitude: pharmacies.latitude,
+      longitude: pharmacies.longitude,
+      deliveryPricingMode: pharmacies.deliveryPricingMode,
+      deliveryBaseCharge: pharmacies.deliveryBaseCharge,
+      deliveryBaseKm: pharmacies.deliveryBaseKm,
+      deliveryPerKmRate: pharmacies.deliveryPerKmRate,
+      deliveryMinCharge: pharmacies.deliveryMinCharge,
+      deliveryMaxKm: pharmacies.deliveryMaxKm,
+      deliveryRoadFactor: pharmacies.deliveryRoadFactor,
     })
     .from(pharmacies)
     .where(eq(pharmacies.isMainBranch, true))
@@ -43,17 +55,81 @@ export const getMainBranch = async () => {
   return p && p.isActive ? p : null;
 };
 
+const pricingView = (p) => {
+  const pr = pricingFrom(p);
+  return {
+    mode: pr.mode,
+    baseCharge: pr.baseCharge,
+    baseKm: pr.baseKm,
+    perKmRate: pr.perKmRate,
+    minCharge: pr.minCharge,
+    maxKm: pr.maxKm,
+    // the app asks for a map location only when the price depends on it
+    needsLocation: pr.mode === "per_km" && Boolean(pr.pharmacyLocation),
+  };
+};
+
 const shopInfo = (p) =>
   p
     ? {
-        pharmacy: { id: p.id, name: p.name, address: p.address, phone: p.phone },
+        pharmacy: {
+          id: p.id,
+          name: p.name,
+          address: p.address,
+          phone: p.phone,
+          location: p.latitude !== null && p.longitude !== null ? { lat: money(p.latitude), lng: money(p.longitude) } : null,
+        },
+        deliveryPricing: pricingView(p),
         ordersEnabled: Boolean(p.onlineOrdersEnabled) && (p.deliveryEnabled || p.pickupEnabled),
         deliveryEnabled: Boolean(p.deliveryEnabled),
         pickupEnabled: Boolean(p.pickupEnabled),
-        deliveryCharge: money(p.deliveryCharge),
+        // flat mode: the charge; per km: the lowest charge ("from ৳30") until the app gets a quote
+        deliveryCharge: p.deliveryPricingMode === "per_km" ? Math.max(money(p.deliveryBaseCharge), money(p.deliveryMinCharge)) : money(p.deliveryCharge),
         message: p.onlineOrdersEnabled ? null : "The pharmacy is not taking online orders right now.",
       }
-    : { pharmacy: null, ordersEnabled: false, deliveryEnabled: false, pickupEnabled: false, deliveryCharge: 0, message: "Online ordering is not open yet." };
+    : { pharmacy: null, ordersEnabled: false, deliveryEnabled: false, pickupEnabled: false, deliveryCharge: 0, deliveryPricing: null, message: "Online ordering is not open yet." };
+
+const pointFrom = (b) => ({ lat: Number(b?.lat ?? b?.deliveryLat), lng: Number(b?.lng ?? b?.deliveryLng) });
+
+/**
+ * @desc How far is this point from the pharmacy, and what is the delivery charge
+ * @route POST /api/v1/shop/delivery-quote  { lat, lng }
+ */
+export const getDeliveryQuote = async (req, res, next) => {
+  try {
+    const branch = await getMainBranch();
+    if (!branch) throw ApiError.badRequest("Online ordering is not open yet.");
+    const point = pointFrom(req.body);
+    if (!validPoint(point)) throw ApiError.badRequest("Pick your location on the map.");
+    const q = await quoteDelivery(branch, point);
+    res.json({
+      success: true,
+      data: { deliverable: q.deliverable, charge: q.charge, distanceKm: q.distanceKm, mode: q.mode, message: q.message || null },
+    });
+  } catch (e) {
+    next(e);
+  }
+};
+
+/** @route GET /api/v1/shop/geo/search?q=  places for the map's search box (Bangladesh) */
+export const geoSearch = async (req, res, next) => {
+  try {
+    res.json({ success: true, data: await searchPlaces(req.query.q) });
+  } catch (e) {
+    next(e);
+  }
+};
+
+/** @route GET /api/v1/shop/geo/reverse?lat&lng  address text for a pin */
+export const geoReverse = async (req, res, next) => {
+  try {
+    const point = pointFrom(req.query);
+    if (!validPoint(point)) throw ApiError.badRequest("Invalid location.");
+    res.json({ success: true, data: await reverseGeocode(point.lat, point.lng) });
+  } catch (e) {
+    next(e);
+  }
+};
 
 /** @route GET /api/v1/shop/info */
 export const getShopInfo = async (req, res, next) => {
@@ -162,6 +238,16 @@ export const createOrder = async (req, res, next) => {
     const address = String(req.body?.deliveryAddress || "").trim().slice(0, 500);
     if (fulfillment === "delivery" && address.length < 5) throw ApiError.badRequest("Write your delivery address.");
 
+    // delivery charge is worked out here from the map location — never taken from the app
+    const point = pointFrom(req.body);
+    const hasPoint = validPoint(point);
+    let quote = null;
+    if (fulfillment === "delivery") {
+      if (info.deliveryPricing.needsLocation && !hasPoint) throw ApiError.badRequest("Pick your delivery location on the map.");
+      quote = await quoteDelivery(branch, hasPoint ? point : null);
+      if (!quote.deliverable) throw ApiError.badRequest(quote.message || "Home delivery is not available to this location. Choose pickup.");
+    }
+
     const asked = Array.isArray(req.body?.items) ? req.body.items : [];
     if (!asked.length) throw ApiError.badRequest("Your cart is empty.");
     if (asked.length > 50) throw ApiError.badRequest("Too many items in one order (max 50).");
@@ -212,7 +298,7 @@ export const createOrder = async (req, res, next) => {
     }
 
     const subtotal = Number(items.reduce((a, i) => a + i.totalPrice, 0).toFixed(2));
-    const deliveryCharge = fulfillment === "delivery" ? info.deliveryCharge : 0;
+    const deliveryCharge = fulfillment === "delivery" ? Number(quote?.charge || 0) : 0;
     const now = new Date();
     const [order] = await db
       .insert(onlineOrders)
@@ -226,6 +312,10 @@ export const createOrder = async (req, res, next) => {
         status: "pending",
         fulfillment,
         deliveryAddress: fulfillment === "delivery" ? address : null,
+        deliveryLat: fulfillment === "delivery" && hasPoint ? point.lat.toFixed(7) : null,
+        deliveryLng: fulfillment === "delivery" && hasPoint ? point.lng.toFixed(7) : null,
+        distanceKm: fulfillment === "delivery" && quote?.distanceKm !== null && quote?.distanceKm !== undefined ? Number(quote.distanceKm).toFixed(2) : null,
+        deliveryRateSnapshot: fulfillment === "delivery" ? { ...quote.snapshot, source: quote.source } : null,
         note: String(req.body?.note || "").trim().slice(0, 500) || null,
         prescriptionUrl: /^https?:\/\//.test(String(req.body?.prescriptionUrl || "")) ? String(req.body.prescriptionUrl).slice(0, 500) : null,
         items,
@@ -239,10 +329,22 @@ export const createOrder = async (req, res, next) => {
       })
       .returning();
 
+    logOrderEvent(order, "placed", { type: "customer", id: c.id, name: c.name });
+
+    // remember where this customer lives, so the map opens there next time
+    if (fulfillment === "delivery" && hasPoint) {
+      db.update(appCustomers)
+        .set({ latitude: point.lat.toFixed(7), longitude: point.lng.toFixed(7), address, updatedAt: now })
+        .where(eq(appCustomers.id, c.id))
+        .catch(() => {});
+    }
+
+    const km = order.distanceKm ? ` · ${Number(order.distanceKm).toFixed(1)} km` : "";
     notifyPharmacyStaff(branch.id, {
-      title: "New online order 🛒",
-      body: `${c.name} ordered ${items.length} item${items.length > 1 ? "s" : ""} · ৳${Number(order.total).toFixed(0)} (${fulfillment === "pickup" ? "pickup" : "delivery"})`,
-      data: { type: "online_order", orderId: order.id, url: `/pharmacy/order/${order.id}` },
+      title: "নতুন অর্ডার এসেছে 🛒",
+      body: `${c.name} · ${items.length} item${items.length > 1 ? "s" : ""} · ৳${Number(order.total).toFixed(0)} (${fulfillment === "pickup" ? "pickup" : "delivery"}${km})`,
+      data: { type: "online_order", orderId: order.id, orderNo: order.orderNo, url: `/pharmacy/order/${order.id}` },
+      ...NEW_ORDER_PUSH,
     });
 
     res.status(201).json({ success: true, message: `Order #${order.orderNo} placed.`, data: order });
@@ -311,6 +413,7 @@ export const cancelMyOrder = async (req, res, next) => {
       })
       .where(eq(onlineOrders.id, order.id))
       .returning();
+    logOrderEvent(order, "cancelled", { type: "customer", id: req.customer.id, name: req.customer.name }, reason);
     notifyPharmacyStaff(order.pharmacyId, {
       title: "Order cancelled by customer",
       body: `#${order.orderNo} · ${order.customerName}: ${reason}`,

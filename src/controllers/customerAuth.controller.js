@@ -27,6 +27,8 @@ const publicCustomer = (c) => ({
   phone: c.phone,
   memberCode: c.memberCode,
   address: c.address,
+  // last delivery location picked on the map (the map opens here next time)
+  location: c.latitude !== null && c.latitude !== undefined && c.longitude !== null ? { lat: Number(c.latitude), lng: Number(c.longitude) } : null,
   pharmacyId: c.pharmacyId,
   role: "customer",
 });

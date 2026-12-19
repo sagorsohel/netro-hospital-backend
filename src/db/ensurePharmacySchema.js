@@ -254,6 +254,53 @@ export async function ensurePharmacySchema() {
   // ---- an app order's medicines are kept aside (taken out of stock) once it is confirmed
   await db.execute(sql`ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS stock_held BOOLEAN NOT NULL DEFAULT false;`);
 
+  // ---- distance-based delivery charge + who confirmed each order
+  await db.execute(sql`
+    ALTER TABLE pharmacies
+      ADD COLUMN IF NOT EXISTS latitude NUMERIC(10, 7),
+      ADD COLUMN IF NOT EXISTS longitude NUMERIC(10, 7),
+      ADD COLUMN IF NOT EXISTS delivery_pricing_mode VARCHAR(10) NOT NULL DEFAULT 'flat',
+      ADD COLUMN IF NOT EXISTS delivery_base_charge NUMERIC(10, 2) NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS delivery_base_km NUMERIC(6, 2) NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS delivery_per_km_rate NUMERIC(10, 2) NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS delivery_min_charge NUMERIC(10, 2) NOT NULL DEFAULT 0,
+      ADD COLUMN IF NOT EXISTS delivery_max_km NUMERIC(6, 2),
+      ADD COLUMN IF NOT EXISTS delivery_road_factor NUMERIC(4, 2) NOT NULL DEFAULT 1.30;
+  `);
+  await db.execute(sql`
+    ALTER TABLE app_customers
+      ADD COLUMN IF NOT EXISTS latitude NUMERIC(10, 7),
+      ADD COLUMN IF NOT EXISTS longitude NUMERIC(10, 7);
+  `);
+  await db.execute(sql`
+    ALTER TABLE online_orders
+      ADD COLUMN IF NOT EXISTS delivery_lat NUMERIC(10, 7),
+      ADD COLUMN IF NOT EXISTS delivery_lng NUMERIC(10, 7),
+      ADD COLUMN IF NOT EXISTS distance_km NUMERIC(8, 2),
+      ADD COLUMN IF NOT EXISTS delivery_rate_snapshot JSONB,
+      ADD COLUMN IF NOT EXISTS confirmed_by_id VARCHAR(64),
+      ADD COLUMN IF NOT EXISTS confirmed_by_name VARCHAR(255),
+      ADD COLUMN IF NOT EXISTS confirmed_by_type VARCHAR(20),
+      ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMP;
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS online_order_events (
+      id VARCHAR(64) PRIMARY KEY,
+      order_id VARCHAR(64) NOT NULL,
+      order_no VARCHAR(40),
+      pharmacy_id INTEGER,
+      action VARCHAR(30) NOT NULL,
+      actor_type VARCHAR(20) NOT NULL,
+      actor_id VARCHAR(64),
+      actor_name VARCHAR(255),
+      note VARCHAR(300),
+      minutes_since_order INTEGER,
+      created_at TIMESTAMP DEFAULT now()
+    );
+  `);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS online_order_events_order_idx ON online_order_events (order_id, created_at);`);
+  await db.execute(sql`CREATE INDEX IF NOT EXISTS online_order_events_actor_idx ON online_order_events (pharmacy_id, action, actor_id, created_at);`);
+
   // ---- medicine reminders (set by the main branch, alarms in the customer app)
   await db.execute(sql`
     CREATE TABLE IF NOT EXISTS medicine_reminders (

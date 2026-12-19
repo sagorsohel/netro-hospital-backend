@@ -1,12 +1,14 @@
 import { and, desc, eq, ilike, inArray, or, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
-import { medicines, onlineOrders, pharmacies, pharmacyCustomers, appCustomers } from "../db/schema.js";
+import { medicines, onlineOrders, onlineOrderEvents, pharmacies, pharmacyCustomers, appCustomers } from "../db/schema.js";
 import { ApiError } from "../utils/ApiError.js";
 import { generateId } from "../utils/generateId.js";
 import { getPagination, buildPaginationMeta } from "../utils/pagination.js";
 import { combineConditions } from "../utils/query.js";
 import { samePhone } from "../utils/phone.js";
-import { notifyCustomer } from "../utils/push.js";
+import { notifyCustomer, notifyPharmacyStaff } from "../utils/push.js";
+import { logOrderEvent, actorOf } from "../utils/orderEvents.js";
+import { pricingFrom, chargeForKm } from "../utils/deliveryPricing.js";
 import { ACTIVE_STATUSES, nextStatuses, customerMessage, ORDER_STATUS } from "../utils/orderFlow.js";
 import { createPharmacyInvoice } from "./pharmacyInvoice.controller.js";
 
@@ -278,9 +280,28 @@ export const updateOnlineOrderStatus = async (req, res, next) => {
     if (target === "cancelled" && !reason) throw ApiError.badRequest("Write why the order is cancelled (the customer will see it).");
 
     const now = new Date();
-    const step = { status: target, at: now.toISOString(), by: req.actor?.name || "Pharmacy", byType: "pharmacy", ...(reason ? { note: reason } : {}) };
+    const actor = actorOf(req);
+    const step = {
+      status: target,
+      at: now.toISOString(),
+      by: actor.name,
+      byId: actor.id,
+      byType: actor.type === "admin" ? "admin" : "pharmacy",
+      ...(reason ? { note: reason } : {}),
+    };
     const sameStatus = and(eq(onlineOrders.id, order.id), eq(onlineOrders.status, order.status));
-    const conflict = () => ApiError.conflict("Someone else just changed this order. Refresh and try again.");
+    // tell the second person who got there first
+    const conflict = async () => {
+      const [fresh] = await db
+        .select({ status: onlineOrders.status, confirmedByName: onlineOrders.confirmedByName, confirmedAt: onlineOrders.confirmedAt })
+        .from(onlineOrders)
+        .where(eq(onlineOrders.id, order.id));
+      if (target === "confirmed" && fresh?.confirmedByName) {
+        const mins = fresh.confirmedAt ? Math.max(0, Math.round((Date.now() - new Date(fresh.confirmedAt).getTime()) / 60000)) : null;
+        return ApiError.conflict(`${fresh.confirmedByName} already confirmed order #${order.orderNo}${mins !== null ? ` ${mins === 0 ? "just now" : `${mins} min ago`}` : ""}.`);
+      }
+      return ApiError.conflict("Someone else just changed this order. Refresh and try again.");
+    };
 
     let updated;
     if (target === "confirmed") {
@@ -289,10 +310,19 @@ export const updateOnlineOrderStatus = async (req, res, next) => {
         await holdStock(tx, order.items);
         const [row] = await tx
           .update(onlineOrders)
-          .set({ status: target, stockHeld: true, timeline: [...(order.timeline || []), step], updatedAt: now })
+          .set({
+            status: target,
+            stockHeld: true,
+            confirmedById: actor.id ? String(actor.id) : null,
+            confirmedByName: actor.name,
+            confirmedByType: actor.type,
+            confirmedAt: now,
+            timeline: [...(order.timeline || []), step],
+            updatedAt: now,
+          })
           .where(sameStatus)
           .returning();
-        if (!row) throw conflict();
+        if (!row) throw await conflict();
         return row;
       });
     } else if (target === "cancelled") {
@@ -303,7 +333,7 @@ export const updateOnlineOrderStatus = async (req, res, next) => {
           .set({ status: target, stockHeld: false, cancelReason: reason, timeline: [...(order.timeline || []), step], updatedAt: now })
           .where(sameStatus)
           .returning();
-        if (!row) throw conflict();
+        if (!row) throw await conflict();
         return row;
       });
     } else if (target === "completed") {
@@ -314,7 +344,7 @@ export const updateOnlineOrderStatus = async (req, res, next) => {
         .set({ status: target, timeline: [...(order.timeline || []), step], updatedAt: now })
         .where(sameStatus)
         .returning();
-      if (!claimed) throw conflict();
+      if (!claimed) throw await conflict();
       let invoice;
       try {
         const customer = await pharmacyCustomerFor(order, order.pharmacyId);
@@ -335,7 +365,23 @@ export const updateOnlineOrderStatus = async (req, res, next) => {
         .set({ status: target, timeline: [...(order.timeline || []), step], updatedAt: now })
         .where(sameStatus)
         .returning();
-      if (!updated) throw conflict();
+      if (!updated) throw await conflict();
+    }
+
+    logOrderEvent(order, target, actor, reason || null);
+
+    // the other staff phones: stop, someone has it
+    if (target === "confirmed") {
+      notifyPharmacyStaff(
+        order.pharmacyId,
+        {
+          title: `Order #${order.orderNo} confirmed ✅`,
+          body: `${actor.name} confirmed ${order.customerName}'s order.`,
+          data: { type: "online_order", orderId: order.id, url: `/pharmacy/order/${order.id}` },
+        },
+        "online_orders",
+        { exceptUserId: actor.type === "pharmacy_user" ? String(actor.id) : undefined }
+      );
     }
 
     notifyCustomer(order.appCustomerId, {
@@ -360,6 +406,30 @@ export const updateOnlineOrderStatus = async (req, res, next) => {
   }
 };
 
+const n2 = (v) => (v === null || v === undefined || v === "" ? null : Number(v));
+const deliverySettingsView = (p) => {
+  const pr = pricingFrom(p);
+  return {
+    pharmacyId: p.id,
+    name: p.name,
+    address: p.address,
+    deliveryEnabled: Boolean(p.deliveryEnabled),
+    mode: pr.mode,
+    flatCharge: pr.flatCharge,
+    baseCharge: pr.baseCharge,
+    baseKm: pr.baseKm,
+    perKmRate: pr.perKmRate,
+    minCharge: pr.minCharge,
+    maxKm: pr.maxKm,
+    roadFactor: pr.roadFactor,
+    latitude: n2(p.latitude),
+    longitude: n2(p.longitude),
+    // examples so the admin sees what customers will pay
+    examples: pr.mode === "per_km" ? [1, 2, 3, 5, 8].map((km) => ({ km, charge: chargeForKm(km, pr) })) : [],
+    mapsProvider: process.env.GOOGLE_MAPS_API_KEY ? "google" : "openstreetmap",
+  };
+};
+
 const settingsView = (p) => ({
   pharmacyId: p.id,
   name: p.name,
@@ -368,6 +438,8 @@ const settingsView = (p) => ({
   deliveryEnabled: Boolean(p.deliveryEnabled),
   pickupEnabled: Boolean(p.pickupEnabled),
   deliveryCharge: Number(p.deliveryCharge || 0),
+  // set by the hospital admin (Pharmacies page); shown read-only in the pharmacy panel
+  deliveryPricing: deliverySettingsView(p),
 });
 
 /** @route GET /api/v1/online-orders/settings */
@@ -392,13 +464,155 @@ export const updateOnlineOrderSettings = async (req, res, next) => {
     for (const k of ["onlineOrdersEnabled", "deliveryEnabled", "pickupEnabled"]) {
       if (b[k] !== undefined) updates[k] = Boolean(b[k]);
     }
-    if (b.deliveryCharge !== undefined) {
+    if (b.deliveryCharge !== undefined && req.actor?.type !== "admin") {
+      const [cur] = await db.select({ deliveryCharge: pharmacies.deliveryCharge }).from(pharmacies).where(eq(pharmacies.id, pid));
+      if (Number(cur?.deliveryCharge) !== Number(b.deliveryCharge)) {
+        throw ApiError.forbidden("The delivery charge is set by the hospital admin (Pharmacies → Delivery charge).");
+      }
+    } else if (b.deliveryCharge !== undefined) {
       const n = Number(b.deliveryCharge);
       if (!Number.isFinite(n) || n < 0 || n > 100000) throw ApiError.badRequest("Delivery charge must be 0 or more.");
       updates.deliveryCharge = n.toFixed(2);
     }
     const [p] = await db.update(pharmacies).set(updates).where(eq(pharmacies.id, pid)).returning();
     res.json({ success: true, message: "Online order settings saved.", data: settingsView(p) });
+  } catch (e) {
+    next(e);
+  }
+};
+
+/** the pharmacy the hospital admin is setting: ?pharmacyId, else the main branch */
+const adminPharmacy = async (req) => {
+  const pid = Number(req.query.pharmacyId) || null;
+  const [p] = pid
+    ? await db.select().from(pharmacies).where(eq(pharmacies.id, pid))
+    : await db.select().from(pharmacies).where(eq(pharmacies.isMainBranch, true));
+  if (!p) throw ApiError.notFound(pid ? "Pharmacy not found." : "No main branch yet. Make a pharmacy the main branch first.");
+  return p;
+};
+
+/** @route GET /api/v1/online-orders/delivery-settings?pharmacyId  (hospital admin) */
+export const getDeliverySettings = async (req, res, next) => {
+  try {
+    res.json({ success: true, data: deliverySettingsView(await adminPharmacy(req)) });
+  } catch (e) {
+    next(e);
+  }
+};
+
+/**
+ * @route PUT /api/v1/online-orders/delivery-settings?pharmacyId  (hospital admin)
+ * { mode: "flat"|"per_km", flatCharge, baseCharge, baseKm, perKmRate, minCharge, maxKm|null, roadFactor, latitude, longitude }
+ */
+export const updateDeliverySettings = async (req, res, next) => {
+  try {
+    const p = await adminPharmacy(req);
+    const b = req.body || {};
+    const updates = { updatedAt: new Date() };
+    const money = (k, col, max = 100000) => {
+      if (b[k] === undefined) return;
+      const n = Number(b[k]);
+      if (!Number.isFinite(n) || n < 0 || n > max) throw ApiError.badRequest(`${k} must be a number from 0 to ${max}.`);
+      updates[col] = n.toFixed(2);
+    };
+    if (b.mode !== undefined) {
+      if (!["flat", "per_km"].includes(b.mode)) throw ApiError.badRequest('mode must be "flat" or "per_km".');
+      updates.deliveryPricingMode = b.mode;
+    }
+    money("flatCharge", "deliveryCharge");
+    money("baseCharge", "deliveryBaseCharge");
+    money("baseKm", "deliveryBaseKm", 100);
+    money("perKmRate", "deliveryPerKmRate", 10000);
+    money("minCharge", "deliveryMinCharge");
+    if (b.maxKm !== undefined) {
+      if (b.maxKm === null || b.maxKm === "") updates.deliveryMaxKm = null;
+      else {
+        const n = Number(b.maxKm);
+        if (!Number.isFinite(n) || n <= 0 || n > 500) throw ApiError.badRequest("Max km must be more than 0 (or empty for no limit).");
+        updates.deliveryMaxKm = n.toFixed(2);
+      }
+    }
+    if (b.roadFactor !== undefined) {
+      const n = Number(b.roadFactor);
+      if (!Number.isFinite(n) || n < 1 || n > 3) throw ApiError.badRequest("Road factor must be between 1 and 3.");
+      updates.deliveryRoadFactor = n.toFixed(2);
+    }
+    if (b.latitude !== undefined || b.longitude !== undefined) {
+      const lat = b.latitude === null || b.latitude === "" ? null : Number(b.latitude);
+      const lng = b.longitude === null || b.longitude === "" ? null : Number(b.longitude);
+      if ((lat === null) !== (lng === null)) throw ApiError.badRequest("Give both latitude and longitude.");
+      if (lat !== null && (!Number.isFinite(lat) || Math.abs(lat) > 90 || !Number.isFinite(lng) || Math.abs(lng) > 180)) {
+        throw ApiError.badRequest("Invalid pharmacy location.");
+      }
+      updates.latitude = lat === null ? null : lat.toFixed(7);
+      updates.longitude = lng === null ? null : lng.toFixed(7);
+    }
+    const nextMode = updates.deliveryPricingMode || p.deliveryPricingMode;
+    const nextLat = updates.latitude !== undefined ? updates.latitude : p.latitude;
+    if (nextMode === "per_km" && (nextLat === null || nextLat === undefined)) {
+      throw ApiError.badRequest("Set the pharmacy's location on the map first — the distance is measured from there.");
+    }
+    const [saved] = await db.update(pharmacies).set(updates).where(eq(pharmacies.id, p.id)).returning();
+    res.json({ success: true, message: "Delivery charge saved. The app shows the new charge on the next order.", data: deliverySettingsView(saved) });
+  } catch (e) {
+    next(e);
+  }
+};
+
+/**
+ * @desc Who confirmed which order (and how fast), plus a count per staff member
+ * @route GET /api/v1/online-orders/confirm-history?from=YYYY-MM-DD&to=YYYY-MM-DD&staffId&action=confirmed&page
+ */
+export const getConfirmHistory = async (req, res, next) => {
+  try {
+    const { page, limit, offset } = getPagination(req.query, 30);
+    const pid = scopePharmacyId(req);
+    const action = String(req.query.action || "confirmed");
+    const conds = [eq(onlineOrderEvents.action, action)];
+    if (pid) conds.push(eq(onlineOrderEvents.pharmacyId, pid));
+    if (req.query.staffId) conds.push(eq(onlineOrderEvents.actorId, String(req.query.staffId)));
+    // dates are Dhaka days (UTC+6)
+    const ymd = /^\d{4}-\d{2}-\d{2}$/;
+    if (ymd.test(String(req.query.from || ""))) conds.push(sql`(${onlineOrderEvents.createdAt} + interval '6 hours')::date >= ${String(req.query.from)}::date`);
+    if (ymd.test(String(req.query.to || ""))) conds.push(sql`(${onlineOrderEvents.createdAt} + interval '6 hours')::date <= ${String(req.query.to)}::date`);
+    const where = combineConditions(conds);
+    const [rows, [{ total }], byStaff] = await Promise.all([
+      db
+        .select({
+          id: onlineOrderEvents.id,
+          orderId: onlineOrderEvents.orderId,
+          orderNo: onlineOrderEvents.orderNo,
+          action: onlineOrderEvents.action,
+          actorType: onlineOrderEvents.actorType,
+          actorId: onlineOrderEvents.actorId,
+          actorName: onlineOrderEvents.actorName,
+          note: onlineOrderEvents.note,
+          minutesSinceOrder: onlineOrderEvents.minutesSinceOrder,
+          createdAt: onlineOrderEvents.createdAt,
+          customerName: onlineOrders.customerName,
+          total: onlineOrders.total,
+          status: onlineOrders.status,
+        })
+        .from(onlineOrderEvents)
+        .leftJoin(onlineOrders, eq(onlineOrders.id, onlineOrderEvents.orderId))
+        .where(where)
+        .orderBy(desc(onlineOrderEvents.createdAt))
+        .limit(limit)
+        .offset(offset),
+      db.select({ total: sql`count(*)`.mapWith(Number) }).from(onlineOrderEvents).where(where),
+      db
+        .select({
+          actorId: onlineOrderEvents.actorId,
+          actorName: sql`max(${onlineOrderEvents.actorName})`,
+          count: sql`count(*)`.mapWith(Number),
+          avgMinutes: sql`round(avg(${onlineOrderEvents.minutesSinceOrder}), 1)`.mapWith(Number),
+        })
+        .from(onlineOrderEvents)
+        .where(where)
+        .groupBy(onlineOrderEvents.actorId)
+        .orderBy(desc(sql`count(*)`)),
+    ]);
+    res.json({ success: true, data: rows, byStaff, pagination: buildPaginationMeta(total, page, limit) });
   } catch (e) {
     next(e);
   }
